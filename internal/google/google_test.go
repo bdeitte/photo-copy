@@ -155,8 +155,11 @@ func TestGoogleThrottle_TestMode(t *testing.T) {
 	t.Setenv("PHOTO_COPY_TEST_MODE", "1")
 	c := newTestGoogleClient()
 	start := time.Now()
-	c.throttle()
-	c.throttle()
+	for range 2 {
+		if err := c.throttle(context.Background()); err != nil {
+			t.Fatalf("throttle() error = %v", err)
+		}
+	}
 	elapsed := time.Since(start)
 	if elapsed > 100*time.Millisecond {
 		t.Errorf("throttle in test mode took %v, expected near-zero", elapsed)
@@ -336,3 +339,78 @@ func TestRetryableDo_NonInvalidGrantRetries(t *testing.T) {
 	}
 }
 
+
+func TestUpload_StopsWhenCancelled(t *testing.T) {
+	t.Setenv("PHOTO_COPY_TEST_MODE", "1")
+	dir := t.TempDir()
+	for _, name := range []string{"a.jpg", "b.jpg", "c.jpg"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	c := newTestGoogleClient()
+	c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		cancel() // cancel while the first file is uploading
+		return nil, ctx.Err()
+	})
+
+	result, err := c.Upload(ctx, dir, 0, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Upload() error = %v, want context.Canceled", err)
+	}
+	if calls != 1 {
+		t.Errorf("got %d requests, want 1", calls)
+	}
+	if result.Failed != 0 {
+		t.Errorf("cancelled files should not be recorded as failures, got %d", result.Failed)
+	}
+}
+
+func TestUpload_CancelledBetweenFilesStartsNoMore(t *testing.T) {
+	t.Setenv("PHOTO_COPY_TEST_MODE", "1")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.jpg"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls := 0
+	c := newTestGoogleClient()
+	c.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("should not be called")
+	})
+
+	if _, err := c.Upload(ctx, dir, 0, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("Upload() error = %v, want context.Canceled", err)
+	}
+	if calls != 0 {
+		t.Errorf("got %d requests, want 0", calls)
+	}
+}
+
+func TestRetryableDo_CancelInterruptsThrottle(t *testing.T) {
+	c := newTestGoogleClient()
+	// A last request in the future makes the throttle wait far longer than the
+	// test would run if it ignored cancellation.
+	c.lastRequest = time.Now().Add(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	built := false
+
+	_, err := c.retryableDo(ctx, func() (*http.Request, error) {
+		built = true
+		return http.NewRequest("GET", "http://example.com", nil)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("retryableDo() error = %v, want context.Canceled", err)
+	}
+	if built {
+		t.Error("request should not be built after cancellation")
+	}
+}

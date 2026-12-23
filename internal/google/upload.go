@@ -79,6 +79,9 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		var filtered []string
 		dateFiltered := 0
 		for _, relPath := range toUpload {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			fullPath := filepath.Join(inputDir, relPath)
 			fileDate := mediadate.ResolveDate(fullPath)
 			switch {
@@ -134,6 +137,11 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	estimator := transfer.NewEstimator()
 
 	for i, relPath := range toUpload {
+		if err := ctx.Err(); err != nil {
+			result.Finish()
+			return result, err
+		}
+
 		filename := filepath.Base(relPath)
 		fullPath := filepath.Join(inputDir, relPath)
 		dateStr := ""
@@ -145,6 +153,10 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 
 		uploadToken, err := c.uploadBytes(ctx, fullPath, filename)
 		if err != nil {
+			if ctx.Err() != nil {
+				result.Finish()
+				return result, ctx.Err()
+			}
 			if errors.Is(err, errTokenExpired) {
 				result.Finish()
 				return result, err
@@ -157,6 +169,10 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 
 		c.log.Debug("got upload token for %s, creating media item", relPath)
 		if err := c.createMediaItem(ctx, uploadToken, filename); err != nil {
+			if ctx.Err() != nil {
+				result.Finish()
+				return result, ctx.Err()
+			}
 			if errors.Is(err, errTokenExpired) {
 				result.Finish()
 				return result, err

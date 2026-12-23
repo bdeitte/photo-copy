@@ -96,18 +96,27 @@ func NewClient(ctx context.Context, cfg *config.GoogleConfig, configDir string, 
 	}, nil
 }
 
-// throttle ensures we don't exceed Google Photos API rate limits.
-func (c *Client) throttle() {
+// throttle ensures we don't exceed Google Photos API rate limits. It returns
+// early with the context's error if ctx is cancelled.
+func (c *Client) throttle(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if isTestMode() {
-		return
+		return nil
 	}
 	if !c.lastRequest.IsZero() {
 		elapsed := time.Since(c.lastRequest)
 		if elapsed < minUploadInterval {
-			time.Sleep(minUploadInterval - elapsed)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(minUploadInterval - elapsed):
+			}
 		}
 	}
 	c.lastRequest = time.Now()
+	return nil
 }
 
 // retryDelay calculates the backoff delay, honoring the Retry-After header if present.
@@ -128,7 +137,9 @@ func (c *Client) retryDelay(attempt int, resp *http.Response) time.Duration {
 // retryableDo performs an HTTP request with throttling and retry on 429/5xx errors.
 func (c *Client) retryableDo(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		c.throttle()
+		if err := c.throttle(ctx); err != nil {
+			return nil, err
+		}
 
 		req, err := buildReq()
 		if err != nil {
