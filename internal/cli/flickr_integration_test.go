@@ -1542,3 +1542,50 @@ func TestFlickrUpload_FatalError_NoSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestFlickrUpload_UnconfirmedResponseIsFailure(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantReason string
+	}{
+		{
+			name:       "stat fail",
+			body:       `<?xml version="1.0" encoding="utf-8" ?><rsp stat="fail"><err code="6" msg="User exceeded upload limit" /></rsp>`,
+			wantReason: "User exceeded upload limit (code 6)",
+		},
+		{
+			name:       "html page",
+			body:       `<html><body>Service unavailable</body></html>`,
+			wantReason: "unexpected upload response",
+		},
+		{
+			name:       "empty body",
+			body:       "",
+			wantReason: "unexpected upload response",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inputDir := t.TempDir()
+			configDir := t.TempDir()
+			setupFlickrConfig(t, configDir)
+			_ = os.WriteFile(filepath.Join(inputDir, "photo.jpg"), testImageData, 0644)
+
+			mock := mockserver.NewFlickr(t).
+				OnUpload(mockserver.RespondBytes(200, []byte(tt.body))).
+				Start()
+
+			setTestEnv(t, configDir)
+			t.Setenv("PHOTO_COPY_FLICKR_UPLOAD_URL", mock.UploadURL)
+
+			err, stderr := executeCmdCapture(t, "flickr", "upload", inputDir)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(stderr, "1 failed") || !strings.Contains(stderr, tt.wantReason) {
+				t.Errorf("output should report 1 failure with reason %q, got:\n%s", tt.wantReason, stderr)
+			}
+		})
+	}
+}

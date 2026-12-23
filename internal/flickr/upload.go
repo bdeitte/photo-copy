@@ -3,6 +3,7 @@ package flickr
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -198,15 +199,36 @@ func (c *Client) uploadFile(ctx context.Context, filePath string) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		c.log.Debug("reading upload response body: %v", readErr)
-	}
 	c.log.Debug("HTTP response: %d %s", resp.StatusCode, resp.Status)
 	c.log.Debug("upload response body: %s", string(respBody))
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("upload failed HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
+	if readErr != nil {
+		return fmt.Errorf("reading upload response: %w", readErr)
+	}
 
+	return checkUploadResponse(respBody)
+}
+
+// checkUploadResponse returns an error unless the response confirms the upload.
+// Flickr reports upload failures such as an exceeded quota with HTTP 200 and
+// stat="fail" in the XML body, so the HTTP status alone is not enough.
+func checkUploadResponse(body []byte) error {
+	var rsp struct {
+		XMLName xml.Name `xml:"rsp"`
+		Stat    string   `xml:"stat,attr"`
+		Err     struct {
+			Code int    `xml:"code,attr"`
+			Msg  string `xml:"msg,attr"`
+		} `xml:"err"`
+	}
+	if err := xml.Unmarshal(body, &rsp); err != nil {
+		return fmt.Errorf("unexpected upload response: %w: %s", err, string(body))
+	}
+	if rsp.Stat != "ok" {
+		return fmt.Errorf("Flickr rejected the upload: %s (code %d)", rsp.Err.Msg, rsp.Err.Code) //nolint:staticcheck // proper noun
+	}
 	return nil
 }
