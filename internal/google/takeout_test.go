@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -953,5 +955,87 @@ func TestImportTakeout_NoSidecarLogsNoDate(t *testing.T) {
 	// that date was never written to the extracted file.
 	if strings.Contains(out, "(2020-06-15)") {
 		t.Errorf("extracted log line must not include a date when no sidecar was matched, got:\n%s", out)
+	}
+}
+
+// readOutputContents returns the sorted contents of the media files directly in dir.
+func readOutputContents(t *testing.T, dir string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var contents []string
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents = append(contents, string(data))
+	}
+	sort.Strings(contents)
+	return contents
+}
+
+func TestImportTakeout_ResumeKeepsSameNameFromOtherYear(t *testing.T) {
+	takeoutDir := t.TempDir()
+	outputDir := t.TempDir()
+	createTestZip(t, takeoutDir, map[string]string{
+		"Google Photos/IMG_0001.png":                  "root",
+		"Google Photos/Photos from 2019/IMG_0001.png": "from 2019",
+		"Google Photos/Photos from 2022/IMG_0001.png": "from 2022",
+	})
+
+	// Interrupt the first run after one file.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := ImportTakeout(ctx, takeoutDir, outputDir, nil, true, withAfterExtract(cancel)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first run: error = %v, want context.Canceled", err)
+	}
+
+	result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, true)
+	if err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+	if result.Succeeded != 2 || result.Skipped != 1 {
+		t.Errorf("second run: succeeded=%d skipped=%d, want 2 and 1", result.Succeeded, result.Skipped)
+	}
+	want := []string{"from 2019", "from 2022", "root"}
+	if got := readOutputContents(t, outputDir); !slices.Equal(got, want) {
+		t.Errorf("output contents = %q, want %q", got, want)
+	}
+}
+
+func TestImportTakeout_LegacyImportLog(t *testing.T) {
+	// Logs from earlier versions record year-folder files by bare filename.
+	tests := []struct {
+		name          string
+		log           string
+		wantSucceeded int
+		wantSkipped   int
+	}{
+		{"all copies logged", "IMG_0001.png\nIMG_0001.png\n", 0, 2},
+		{"ambiguous copies are extracted again", "IMG_0001.png\n", 2, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			takeoutDir := t.TempDir()
+			outputDir := t.TempDir()
+			createTestZip(t, takeoutDir, map[string]string{
+				"Google Photos/Photos from 2019/IMG_0001.png": "from 2019",
+				"Google Photos/Photos from 2022/IMG_0001.png": "from 2022",
+			})
+			if err := os.WriteFile(filepath.Join(outputDir, importLogFile), []byte(tt.log), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, true)
+			if err != nil {
+				t.Fatalf("import failed: %v", err)
+			}
+			if result.Succeeded != tt.wantSucceeded || result.Skipped != tt.wantSkipped {
+				t.Errorf("succeeded=%d skipped=%d, want %d and %d", result.Succeeded, result.Skipped, tt.wantSucceeded, tt.wantSkipped)
+			}
+		})
 	}
 }

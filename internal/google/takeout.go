@@ -109,6 +109,8 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 
 	log.Info("found %d media files in Google Takeout", result.Expected)
 
+	legacyDone := legacyImported(log, imported, toExtract)
+
 	// Group media entries by zip file to open each zip only once.
 	type zipGroup struct {
 		zipPath string
@@ -172,11 +174,11 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 			}
 
 			// Determine destination path: album -> subdirectory, year -> flat.
-			// relPath is the source-key form used for the import log so that
-			// collision-renamed files still skip on rerun. displayPath reflects
-			// the actual on-disk name and is used for user-facing logs.
+			// displayPath reflects the actual on-disk name and is used for
+			// user-facing logs. The import log uses importKey instead, so that
+			// collision-renamed files still skip on rerun.
 			var relPath string
-			if me.isYearFolder || me.folderName == "" {
+			if isFlattened(me) {
 				relPath = me.basename
 			} else {
 				relPath = filepath.Join(me.folderName, me.basename)
@@ -184,7 +186,8 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 			displayPath := relPath
 
 			// Skip files already recorded in the import log.
-			if imported[relPath] {
+			key := importKey(me)
+			if imported[key] > 0 || (isFlattened(me) && legacyDone[me.basename]) {
 				log.Debug("skipping %s (already imported)", relPath)
 				result.RecordSkip(1)
 				zipSkipped++
@@ -192,7 +195,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 			}
 
 			var destPath string
-			if me.isYearFolder || me.folderName == "" {
+			if isFlattened(me) {
 				destPath = filepath.Join(outputDir, me.basename)
 			} else {
 				destDir := filepath.Join(outputDir, me.folderName)
@@ -228,10 +231,8 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				if collisionErr {
 					continue
 				}
-				// Update displayPath (but not relPath) to reflect the
-				// collision-renamed filename. relPath stays on the source
-				// basename so reruns can skip via the import log.
-				if me.isYearFolder || me.folderName == "" {
+				// Update displayPath to reflect the collision-renamed filename.
+				if isFlattened(me) {
 					displayPath = filepath.Base(destPath)
 				} else {
 					displayPath = filepath.Join(me.folderName, filepath.Base(destPath))
@@ -278,7 +279,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				photoDate = applyTakeoutMetadata(log, me, destPath, jd)
 			}
 
-			if err := appendImportLog(logPath, relPath); err != nil {
+			if err := appendImportLog(logPath, key); err != nil {
 				log.Error("writing import log for %s: %v", relPath, err)
 			}
 
@@ -476,10 +477,48 @@ func extractFile(ctx context.Context, f *zip.File, destPath string) (err error) 
 	return nil
 }
 
-// loadImportLog reads the import log and returns a set of relative paths
-// that have already been imported.
-func loadImportLog(logPath string) (map[string]bool, error) {
-	result := make(map[string]bool)
+// isFlattened reports whether an entry is extracted to the output root rather
+// than to an album subdirectory.
+func isFlattened(me *mediaEntry) bool {
+	return me.isYearFolder || me.folderName == ""
+}
+
+// importKey returns the import log key for an entry. It includes the source
+// folder because flattened files from different years can share a filename.
+// Entries with no folder get a leading separator, so a bare filename in the log
+// always comes from an earlier version (see legacyImported).
+func importKey(me *mediaEntry) string {
+	return me.folderName + string(filepath.Separator) + me.basename
+}
+
+// legacyImported returns the filenames of flattened entries that a log written
+// by an earlier version shows as fully imported. Those versions logged only the
+// filename, once per extracted file. If fewer copies were logged than exist, it
+// is unknown which ones are missing, so all are extracted again: a duplicate is
+// recoverable but a skipped photo is not.
+func legacyImported(log *logging.Logger, imported map[string]int, entries []*mediaEntry) map[string]bool {
+	copies := make(map[string]int)
+	for _, me := range entries {
+		if isFlattened(me) {
+			copies[me.basename]++
+		}
+	}
+	done := make(map[string]bool)
+	for name, n := range copies {
+		logged := imported[name]
+		if logged >= n {
+			done[name] = true
+		} else if logged > 0 {
+			log.Info("%s: import log has %d of %d files with this name, extracting any not logged individually (may create duplicates)", name, logged, n)
+		}
+	}
+	return done
+}
+
+// loadImportLog reads the import log and returns how many times each key was
+// recorded.
+func loadImportLog(logPath string) (map[string]int, error) {
+	result := make(map[string]int)
 
 	f, err := os.Open(logPath)
 	if err != nil {
@@ -494,14 +533,14 @@ func loadImportLog(logPath string) (map[string]bool, error) {
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line != "" {
-			result[line] = true
+			result[line]++
 		}
 	}
 	return result, scanner.Err()
 }
 
-// appendImportLog appends a relative path to the import log.
-func appendImportLog(path, relPath string) (err error) {
+// appendImportLog appends an import key to the import log.
+func appendImportLog(path, key string) (err error) {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
@@ -512,7 +551,7 @@ func appendImportLog(path, relPath string) (err error) {
 		}
 	}()
 
-	_, err = fmt.Fprintln(f, relPath)
+	_, err = fmt.Fprintln(f, key)
 	return err
 }
 
