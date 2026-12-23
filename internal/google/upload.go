@@ -259,10 +259,41 @@ func (c *Client) createMediaItem(ctx context.Context, uploadToken, filename stri
 	}
 	c.log.Debug("createMediaItem response body: %s", string(body))
 
-	if resp.StatusCode != http.StatusOK {
+	// 207 Multi-Status carries per-item results in the same format as 200.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMultiStatus {
 		return fmt.Errorf("create failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
+	return checkMediaItemCreated(body)
+}
+
+// batchCreateResponse is the part of the mediaItems:batchCreate response needed
+// to tell whether each item was created.
+type batchCreateResponse struct {
+	NewMediaItemResults []struct {
+		Status struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"status"`
+	} `json:"newMediaItemResults"`
+}
+
+// checkMediaItemCreated returns an error unless the response confirms the item
+// was created. Google reports per-item failures inside a successful HTTP
+// response, so the HTTP status alone is not enough.
+func checkMediaItemCreated(body []byte) error {
+	var parsed batchCreateResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return fmt.Errorf("decoding create response: %w", err)
+	}
+	if len(parsed.NewMediaItemResults) == 0 {
+		return fmt.Errorf("Google Photos did not confirm the item was created: %s", string(body)) //nolint:staticcheck // proper noun
+	}
+	for _, r := range parsed.NewMediaItemResults {
+		if r.Status.Code != 0 {
+			return fmt.Errorf("Google Photos rejected the item: %s (code %d)", r.Status.Message, r.Status.Code) //nolint:staticcheck // proper noun
+		}
+	}
 	return nil
 }
 

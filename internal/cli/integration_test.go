@@ -141,7 +141,7 @@ func TestNoOpWarnings_NoMetadataOnUpload(t *testing.T) {
 	setupFlickrConfig(t, configDir)
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)

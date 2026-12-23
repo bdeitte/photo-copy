@@ -741,7 +741,7 @@ func TestFlickrUpload_HappyPath(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(inputDir, "photo2.jpg"), []byte("jpeg-data-2"), 0644)
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -774,7 +774,7 @@ func TestFlickrUpload_SkipsNonMedia(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(inputDir, "data.csv"), []byte("1,2,3"), 0644)
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -807,7 +807,7 @@ func TestFlickrUpload_NestedSubdirectories(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(inputDir, "album", "nested.jpg"), testImageData, 0644)
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -841,7 +841,7 @@ func TestFlickrUpload_CancelledDuringDiscovery(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(inputDir, "sub", "nested.jpg"), testImageData, 0644)
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -878,7 +878,7 @@ func TestFlickrUpload_LimitFlag(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(inputDir, "c.jpg"), testImageData, 0644)
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -916,7 +916,7 @@ func TestFlickrUpload_DateRange(t *testing.T) {
 	_ = os.Chtimes(outRange, time.Now(), time.Date(2019, 1, 1, 10, 0, 0, 0, time.Local))
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -1278,7 +1278,7 @@ func TestFlickrUpload_PartialFailure(t *testing.T) {
 				// Second file fails
 				mockserver.RespondStatus(500)(w, r)
 			} else {
-				mockserver.RespondStatus(200)(w, r)
+				mockserver.RespondFlickrUploaded()(w, r)
 			}
 		}).
 		Start()
@@ -1330,7 +1330,7 @@ func TestFlickrUpload_EmptyDirectory(t *testing.T) {
 
 	// Empty directory (no media files)
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)

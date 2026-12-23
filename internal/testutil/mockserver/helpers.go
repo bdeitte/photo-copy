@@ -78,3 +78,21 @@ func RespondSequence(handlers ...HandlerFunc) HandlerFunc {
 		handlers[idx](w, r)
 	}
 }
+
+// RespondMediaItemCreated returns a handler that mimics a successful Google
+// Photos mediaItems:batchCreate response for a single item.
+func RespondMediaItemCreated() HandlerFunc {
+	return RespondJSON(http.StatusOK, map[string]any{
+		"newMediaItemResults": []map[string]any{{
+			"uploadToken": "token",
+			"status":      map[string]any{"message": "Success"},
+			"mediaItem":   map[string]any{"id": "item-id"},
+		}},
+	})
+}
+
+// RespondFlickrUploaded returns a handler that mimics a successful Flickr
+// upload response.
+func RespondFlickrUploaded() HandlerFunc {
+	return RespondBytes(http.StatusOK, []byte(`<?xml version="1.0" encoding="utf-8" ?><rsp stat="ok"><photoid>1234</photoid></rsp>`))
+}
