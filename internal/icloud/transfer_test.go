@@ -216,6 +216,52 @@ Done: imported 2 file groups, 1 error, 1 skipped
 	}
 }
 
+func TestUpload_CombinesResultsAcrossBatches(t *testing.T) {
+	requireDarwin(t)
+	// Reports an outcome for each file it is given, chosen by the file's name,
+	// and records the number of files in each run.
+	runs := filepath.Join(t.TempDir(), "runs")
+	installFakeTool(t, "PHOTO_COPY_OSXPHOTOS_PATH", fmt.Sprintf(`
+while [ "$1" != "--" ]; do shift; done
+shift
+echo $# >> '%s'
+i=0
+for f in "$@"; do
+  i=$((i+1))
+  name=${f##*/}
+  echo "Importing $f ($i/$#)"
+  case "$name" in
+    bad*) echo "Error importing file $name" >&2 ;;
+    dup*) echo "Skipping duplicate $name" ;;
+    *) echo "Imported $name with UUID 1111" ;;
+  esac
+done`, runs))
+	dir := uploadDir(t, "bad1.jpg", "dup1.jpg", "dup2.jpg", "new1.jpg", "new2.jpg")
+	client := newTestClient()
+	client.batchSize = 2
+
+	result, err := client.Upload(context.Background(), dir, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Fields(string(data)); !slices.Equal(got, []string{"2", "2", "1"}) {
+		t.Errorf("files per run = %v, want [2 2 1]", got)
+	}
+	if result.Expected != 5 || result.Succeeded != 2 || result.Skipped != 2 || result.Failed != 1 {
+		t.Errorf("expected=%d succeeded=%d skipped=%d failed=%d, want 5, 2, 2, 1",
+			result.Expected, result.Succeeded, result.Skipped, result.Failed)
+	}
+	result.Validate()
+	if len(result.Warnings) != 0 {
+		t.Errorf("unexpected warnings: %v", result.Warnings)
+	}
+}
+
 func TestUpload_WarnsWhenFilesAreUnaccountedFor(t *testing.T) {
 	requireDarwin(t)
 	installFakeTool(t, "PHOTO_COPY_OSXPHOTOS_PATH", "echo 'Done: imported 0 file groups, 0 errors'")

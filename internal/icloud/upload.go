@@ -68,8 +68,8 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	tracker := &importTracker{log: c.log, result: result, estimator: transfer.NewEstimator()}
 
 	// Batch files to avoid exceeding OS ARG_MAX limit (~256KB on macOS).
-	for i := 0; i < len(files); i += uploadBatchSize {
-		end := i + uploadBatchSize
+	for i := 0; i < len(files); i += c.batchSize {
+		end := i + c.batchSize
 		if end > len(files) {
 			end = len(files)
 		}
