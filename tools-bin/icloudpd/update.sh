@@ -45,11 +45,37 @@ download_icloudpd() {
     echo "  -> $binary_name"
 }
 
+asset_status() {
+    curl -sIL -o /dev/null -w '%{http_code}' "${BASE_URL}/icloudpd-${ICLOUDPD_VERSION}-$1" || true
+}
+
+# Check every asset before downloading any, so that a missing one does not leave
+# the bundled binaries at mixed versions.
+for asset in linux-amd64 linux-arm64 macos-amd64 windows-amd64.exe; do
+    status=$(asset_status "$asset")
+    if [ "$status" != "200" ]; then
+        echo "Error: icloudpd $ICLOUDPD_VERSION $asset is not available (HTTP $status). No binaries were changed." >&2
+        exit 1
+    fi
+done
+
+# Older releases have no macOS arm64 binary. Use the amd64 one in its place, which
+# runs via Rosetta 2, so that an arm64 binary from another version is not left behind.
+MACOS_ARM64_ASSET="macos-arm64"
+status=$(asset_status "macos-arm64")
+if [ "$status" = "404" ]; then
+    echo "icloudpd $ICLOUDPD_VERSION has no macOS arm64 binary; using the amd64 one (runs via Rosetta 2)."
+    MACOS_ARM64_ASSET="macos-amd64"
+elif [ "$status" != "200" ]; then
+    echo "Error: could not check for the macOS arm64 binary (HTTP $status). No binaries were changed." >&2
+    exit 1
+fi
+
 # Upstream uses "macos" not "darwin"
 download_icloudpd "linux-amd64"     "icloudpd-linux-amd64"
 download_icloudpd "linux-arm64"     "icloudpd-linux-arm64"
 download_icloudpd "macos-amd64"     "icloudpd-darwin-amd64"
-download_icloudpd "macos-arm64"     "icloudpd-darwin-arm64"
+download_icloudpd "$MACOS_ARM64_ASSET" "icloudpd-darwin-arm64"
 
 # Windows binary has .exe suffix upstream
 echo "Downloading icloudpd $ICLOUDPD_VERSION (windows-amd64)..."
