@@ -54,9 +54,9 @@ Update all bundled tool binaries:
 Update a specific tool:
 
 ```bash
-./tools-bin/update.sh rclone v1.73.2
-./tools-bin/update.sh icloudpd 1.32.2
-./tools-bin/update.sh osxphotos 0.75.6    # macOS only
+./tools-bin/update.sh rclone v1.76.1
+./tools-bin/update.sh icloudpd 1.36.2
+./tools-bin/update.sh osxphotos 0.78.3    # macOS only
 ```
 
 ### Supported file types

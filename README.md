@@ -199,7 +199,7 @@ Download and upload:
 - Requires Apple ID with 2FA. Run `photo-copy config icloud` to authenticate.
 - Session cookies expire approximately every 2 months — re-run config to re-authenticate.
 - Advanced Data Protection must be disabled.
-- icloudpd bundled for Linux amd64/arm64, macOS amd64 (Apple Silicon runs via Rosetta 2), and Windows amd64. Other platforms: `pipx install icloudpd`.
+- icloudpd bundled for Linux and macOS (amd64 and arm64), and Windows amd64. Other platforms: `pipx install icloudpd`.
 
 **iCloud upload notes:**
 - No config needed — imports directly into Photos.app via osxphotos. If iCloud Photos sync is enabled, files upload to iCloud automatically.

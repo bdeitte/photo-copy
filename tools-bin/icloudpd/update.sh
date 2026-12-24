@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-ICLOUDPD_VERSION="${1:-1.32.2}"
+ICLOUDPD_VERSION="${1:-1.36.2}"
 ICLOUDPD_VERSION="${ICLOUDPD_VERSION#v}"  # Strip leading 'v' if present
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$SCRIPT_DIR"
@@ -45,10 +45,11 @@ download_icloudpd() {
     echo "  -> $binary_name"
 }
 
-# Upstream uses "macos" not "darwin", and no arm64 macOS binary exists
+# Upstream uses "macos" not "darwin"
 download_icloudpd "linux-amd64"     "icloudpd-linux-amd64"
 download_icloudpd "linux-arm64"     "icloudpd-linux-arm64"
 download_icloudpd "macos-amd64"     "icloudpd-darwin-amd64"
+download_icloudpd "macos-arm64"     "icloudpd-darwin-arm64"
 
 # Windows binary has .exe suffix upstream
 echo "Downloading icloudpd $ICLOUDPD_VERSION (windows-amd64)..."
