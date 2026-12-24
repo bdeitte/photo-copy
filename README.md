@@ -1,5 +1,8 @@
 ## Photo Copy
 
+> [!NOTE]
+> This project is not in active development, but it may get updated occasionally. If you run into a problem, feel free to create an issue or PR and I will look into it.
+
 Copy and backup your photos and videos.<br>
 Copy between Google Photos, Flickr, AWS S3, and local directories.<br>
 <a href="https://github.com/bdeitte/photo-copy/actions/workflows/ci.yml"><img src="https://github.com/bdeitte/photo-copy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
