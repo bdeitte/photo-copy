@@ -1,13 +1,16 @@
 package google
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/briandeitte/photo-copy/internal/config"
@@ -54,7 +57,7 @@ func TestCollectMediaFiles_IncludesSubdirectories(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(tmpDir, "album", "nested.jpg"), []byte("fake"), 0644)
 	_ = os.WriteFile(filepath.Join(tmpDir, "readme.txt"), []byte("fake"), 0644)
 
-	files, err := collectMediaFiles(tmpDir)
+	files, err := collectMediaFiles(context.Background(), tmpDir)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -68,7 +71,7 @@ func TestCollectMediaFiles_ReturnsRelativePaths(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(tmpDir, "sub"), 0755)
 	_ = os.WriteFile(filepath.Join(tmpDir, "sub", "pic.jpg"), []byte("fake"), 0644)
 
-	files, err := collectMediaFiles(tmpDir)
+	files, err := collectMediaFiles(context.Background(), tmpDir)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -240,7 +243,7 @@ func TestUploadLog_Deduplication(t *testing.T) {
 
 func TestCollectMediaFiles_EmptyDir(t *testing.T) {
 	tmpDir := t.TempDir()
-	files, err := collectMediaFiles(tmpDir)
+	files, err := collectMediaFiles(context.Background(), tmpDir)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -395,22 +398,70 @@ func TestUpload_CancelledBetweenFilesStartsNoMore(t *testing.T) {
 }
 
 func TestRetryableDo_CancelInterruptsThrottle(t *testing.T) {
-	c := newTestGoogleClient()
-	// A last request in the future makes the throttle wait far longer than the
-	// test would run if it ignored cancellation.
-	c.lastRequest = time.Now().Add(time.Hour)
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestGoogleClient()
+		c.lastRequest = time.Now() // forces the next request to wait
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.retryableDo(ctx, func() (*http.Request, error) {
+				return nil, errors.New("request built before the throttle wait ended")
+			})
+			done <- err
+		}()
+
+		synctest.Wait() // returns once the goroutine is blocked in the throttle wait
+		select {
+		case err := <-done:
+			t.Fatalf("retryableDo() returned before cancellation: %v", err)
+		default:
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("retryableDo() error = %v, want context.Canceled", err)
+		}
+		if waited := time.Since(start); waited != 0 {
+			t.Errorf("throttle waited %v after cancellation, want 0", waited)
+		}
+	})
+}
+
+func TestUpload_CancelledDuringScan(t *testing.T) {
+	dir := t.TempDir() // empty, so only the scan can notice the cancellation
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	built := false
 
-	_, err := c.retryableDo(ctx, func() (*http.Request, error) {
-		built = true
-		return http.NewRequest("GET", "http://example.com", nil)
-	})
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("retryableDo() error = %v, want context.Canceled", err)
+	var logs bytes.Buffer
+	c := newTestGoogleClient()
+	c.log = logging.New(false, &logs)
+	if _, err := c.Upload(ctx, dir, 0, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("Upload() error = %v, want context.Canceled", err)
 	}
-	if built {
-		t.Error("request should not be built after cancellation")
+	if strings.Contains(logs.String(), "media files in") {
+		t.Errorf("scan should stop when cancelled, but it completed: %s", logs.String())
+	}
+}
+
+// writerFunc allows using a function as an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestUpload_CancelledAfterScanWithNothingToUpload(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := newTestGoogleClient()
+	// The first log line is written right after the scan finishes.
+	c.log = logging.New(false, writerFunc(func(p []byte) (int, error) {
+		cancel()
+		return len(p), nil
+	}))
+	if _, err := c.Upload(ctx, t.TempDir(), 0, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("Upload() error = %v, want context.Canceled", err)
 	}
 }

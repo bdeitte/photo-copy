@@ -53,7 +53,7 @@ func (c *Client) batchCreateURL() string {
 func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRange *daterange.DateRange) (*transfer.Result, error) {
 	result := transfer.NewResult("google-photos", "upload", inputDir)
 
-	files, err := collectMediaFiles(inputDir)
+	files, err := collectMediaFiles(ctx, inputDir)
 	if err != nil {
 		return result, fmt.Errorf("collecting media files: %w", err)
 	}
@@ -100,6 +100,11 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 			result.RecordSkip(dateFiltered)
 		}
 		toUpload = filtered
+	}
+
+	if err := ctx.Err(); err != nil {
+		result.Finish()
+		return result, err
 	}
 
 	if len(toUpload) == 0 {
@@ -314,13 +319,16 @@ func checkMediaItemCreated(body []byte) error {
 }
 
 // collectMediaFiles walks a directory recursively and returns relative paths
-// of supported media files.
-func collectMediaFiles(dir string) ([]string, error) {
+// of supported media files. It stops with the context's error if ctx is cancelled.
+func collectMediaFiles(ctx context.Context, dir string) ([]string, error) {
 	var files []string
 
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 		if d.IsDir() {
 			return nil
