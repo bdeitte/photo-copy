@@ -153,7 +153,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 		// in the current zip or in a different zip part. We only load what's
 		// needed for this group, so memory usage stays proportional to one
 		// zip's worth of entries rather than the entire export.
-		var jsonData map[string][]byte
+		var jsonData map[zipEntry][]byte
 		if !noMetadata {
 			jsonData = readGroupSidecars(log, g.entries, g.zipPath, zipLookup)
 		}
@@ -275,7 +275,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 			if !noMetadata {
 				var jd []byte
 				if me.jsonEntry != nil {
-					jd = jsonData[me.jsonEntry.entryName]
+					jd = jsonData[*me.jsonEntry]
 				}
 				if jd == nil {
 					missingSidecars++
@@ -379,14 +379,13 @@ func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, destPath strin
 // readGroupSidecars reads JSON sidecar data needed by a group of media entries.
 // Sidecars whose recorded zipPath matches currentZipPath are read directly from
 // zipLookup (the already-open zip). Sidecars in other zips are opened on demand.
-func readGroupSidecars(log *logging.Logger, entries []*mediaEntry, currentZipPath string, zipLookup map[string]*zip.File) map[string][]byte {
-	jsonData := make(map[string][]byte)
+// Results are keyed by zip and entry name because zip parts can hold different
+// sidecars under the same name.
+func readGroupSidecars(log *logging.Logger, entries []*mediaEntry, currentZipPath string, zipLookup map[string]*zip.File) map[zipEntry][]byte {
+	jsonData := make(map[zipEntry][]byte)
 
 	// Separate sidecars into local (same zip, already open) and external.
-	type externalRef struct {
-		entryName string
-	}
-	externalByZip := make(map[string][]externalRef)
+	externalByZip := make(map[string][]zipEntry)
 
 	for _, me := range entries {
 		if me.jsonEntry == nil {
@@ -400,13 +399,13 @@ func readGroupSidecars(log *logging.Logger, entries []*mediaEntry, currentZipPat
 			}
 			data := readZipEntry(log, jf, me.jsonEntry.entryName)
 			if data != nil {
-				jsonData[me.jsonEntry.entryName] = data
+				jsonData[*me.jsonEntry] = data
 			}
 		} else {
 			// Sidecar is in a different zip part.
 			externalByZip[me.jsonEntry.zipPath] = append(
 				externalByZip[me.jsonEntry.zipPath],
-				externalRef{entryName: me.jsonEntry.entryName},
+				*me.jsonEntry,
 			)
 		}
 	}
@@ -429,7 +428,7 @@ func readGroupSidecars(log *logging.Logger, entries []*mediaEntry, currentZipPat
 			}
 			data := readZipEntry(log, jf, ref.entryName)
 			if data != nil {
-				jsonData[ref.entryName] = data
+				jsonData[ref] = data
 			}
 		}
 		_ = r.Close()

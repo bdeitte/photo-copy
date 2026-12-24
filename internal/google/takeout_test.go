@@ -1079,6 +1079,16 @@ func TestImportTakeout_SidecarMatching(t *testing.T) {
 			want:     map[string]int64{"IMG.png": firstTaken, "IMG-edited.png": firstTaken},
 		},
 		{
+			name:     "numbered edited copy without its original",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata(1).json": firstTaken},
+			want:     map[string]int64{"IMG-edited(1).png": firstTaken},
+		},
+		{
+			name:     "edited copy of a numbered file without its original",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata(1).json": firstTaken},
+			want:     map[string]int64{"IMG(1)-edited.png": firstTaken},
+		},
+		{
 			name: "numbered edited copy shares the numbered original's sidecar",
 			sidecars: map[string]int64{
 				"IMG.png.supplemental-metadata.json":    firstTaken,
@@ -1152,5 +1162,62 @@ func TestImportTakeout_WarnsAboutMissingSidecars(t *testing.T) {
 	}
 	if len(result.Warnings) != 0 {
 		t.Errorf("noMetadata should not warn about sidecars, got %v", result.Warnings)
+	}
+}
+
+func TestImportTakeout_EditedCopyUsesSidecarFromSameZip(t *testing.T) {
+	const (
+		firstTaken  = 1500000000
+		secondTaken = 1600000000
+	)
+	takeoutDir := t.TempDir()
+	outputDir := t.TempDir()
+	// Both parts hold a different photo with the same name and its own sidecar.
+	parts := []struct {
+		zipName string
+		label   string
+		taken   int64
+	}{
+		{"takeout-001.zip", "first", firstTaken},
+		{"takeout-002.zip", "second", secondTaken},
+	}
+	want := make(map[string]int64) // file content -> expected mtime
+	for _, part := range parts {
+		createTestZip(t, takeoutDir, map[string]string{
+			"Google Photos/Trip/IMG.png":        part.label + " original",
+			"Google Photos/Trip/IMG-edited.png": part.label + " edited",
+			"Google Photos/Trip/IMG.png.supplemental-metadata.json": fmt.Sprintf(
+				`{"photoTakenTime":{"timestamp":"%d"}}`, part.taken),
+		})
+		if err := os.Rename(filepath.Join(takeoutDir, "takeout.zip"), filepath.Join(takeoutDir, part.zipName)); err != nil {
+			t.Fatal(err)
+		}
+		want[part.label+" original"] = part.taken
+		want[part.label+" edited"] = part.taken
+	}
+
+	if _, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, false); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+
+	paths, err := filepath.Glob(filepath.Join(outputDir, "Trip", "*.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != len(want) {
+		t.Fatalf("got %d files, want %d: %v", len(paths), len(want), paths)
+	}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.ModTime().Unix(); got != want[string(data)] {
+			t.Errorf("%s (%s) mtime = %d, want %d", filepath.Base(p), data, got, want[string(data)])
+		}
 	}
 }

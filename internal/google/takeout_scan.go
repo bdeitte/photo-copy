@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -62,7 +64,7 @@ func trimSupplemental(name string) string {
 //   - The counter of a duplicate moves to the end: "photo(1).jpg" has the sidecar
 //     "photo.jpg(1).json" or "photo.jpg.supplemental-metadata(1).json".
 //   - An edited file ("photo-edited.jpg") has no sidecar of its own. It is only
-//     returned here when the original is absent; see shareSidecarsWithEdited.
+//     returned here when the original is absent; see assignSidecars.
 func matchJSONToMedia(jsonName string, mediaNames []string) string {
 	const jsonExt = ".json"
 	if !strings.HasSuffix(strings.ToLower(jsonName), jsonExt) {
@@ -98,8 +100,9 @@ func matchJSONToMedia(jsonName string, mediaNames []string) string {
 	return ""
 }
 
-// originalOfEdited returns the filename an edited copy was made from, such as
-// "photo.jpg" for "photo-edited.jpg" or "photo(1).jpg" for "photo-edited(1).jpg".
+// originalOfEdited returns the filename an edited copy was made from. A counter
+// can be on either side of the suffix: "photo-edited(1).jpg" and
+// "photo(1)-edited.jpg" both come from "photo(1).jpg".
 // Returns empty string if name has no edited suffix.
 func originalOfEdited(name string) string {
 	name = norm.NFC.String(name)
@@ -128,17 +131,10 @@ func findMedia(baseName string, mediaNames []string) string {
 		}
 	}
 
-	// Try edited suffix: JSON is "photo.jpg.json" -> baseName is "photo.jpg"
-	// Media might be "photo-edited.jpg"
-	ext := filepath.Ext(baseName)
-	stem := strings.TrimSuffix(baseName, ext)
-	for _, suffix := range editedSuffixes {
-		candidate := stem + suffix + ext
-		candidateNorm := norm.NFC.String(candidate)
-		for _, m := range mediaNames {
-			if norm.NFC.String(m) == candidateNorm {
-				return m
-			}
+	// The sidecar names the original, but only an edited copy may be present.
+	for _, m := range mediaNames {
+		if originalOfEdited(m) == normalized {
+			return m
 		}
 	}
 
@@ -154,15 +150,10 @@ func findMediaByPrefix(prefix string, mediaNames []string) string {
 		}
 	}
 
-	// Also try with edited suffixes stripped from the media name
+	// Also try the names that edited copies were made from.
 	for _, m := range mediaNames {
-		ext := filepath.Ext(m)
-		stem := strings.TrimSuffix(m, ext)
-		for _, suffix := range editedSuffixes {
-			stripped := strings.TrimSuffix(stem, suffix) + ext
-			if strings.HasPrefix(norm.NFC.String(stripped), normalizedPrefix) {
-				return m
-			}
+		if original := originalOfEdited(m); original != "" && strings.HasPrefix(original, normalizedPrefix) {
+			return m
 		}
 	}
 
@@ -241,41 +232,7 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 	albumKeys := make(map[dedupKey]bool)
 
 	for _, fc := range allFolders {
-		mediaNames := make([]string, len(fc.mediaEntries))
-		for i, me := range fc.mediaEntries {
-			mediaNames[i] = me.basename
-		}
-
-		// Build a map from media basename to all matching media entries
-		// (same basename can appear in multiple zips within the same folder).
-		mediaByName := make(map[string][]*mediaEntry)
-		for _, me := range fc.mediaEntries {
-			mediaByName[me.basename] = append(mediaByName[me.basename], me)
-		}
-
-		for jsonBase, zes := range fc.jsonEntries {
-			matched := matchJSONToMedia(jsonBase, mediaNames)
-			if matched == "" {
-				continue
-			}
-			// Assign each media entry its best sidecar: prefer same-zip,
-			// fall back to first available cross-zip sidecar.
-			for _, me := range mediaByName[matched] {
-				var best *zipEntry
-				for _, ze := range zes {
-					if ze.zipPath == me.zipPath {
-						best = ze
-						break
-					}
-					if best == nil {
-						best = ze
-					}
-				}
-				me.jsonEntry = best
-			}
-		}
-
-		shareSidecarsWithEdited(fc.mediaEntries)
+		assignSidecars(fc)
 
 		for _, me := range fc.mediaEntries {
 			allMedia = append(allMedia, me)
@@ -299,23 +256,45 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 	return &scanIndex{media: allMedia}, nil
 }
 
-// shareSidecarsWithEdited gives edited copies that have no sidecar the one that
-// belongs to their original in the same folder.
-func shareSidecarsWithEdited(entries []*mediaEntry) {
-	sidecars := make(map[string]*zipEntry)
-	for _, me := range entries {
-		if me.jsonEntry != nil {
-			sidecars[norm.NFC.String(me.basename)] = me.jsonEntry
+// assignSidecars matches the JSON sidecars in a folder to its media entries.
+// Edited copies without a sidecar of their own use their original's.
+func assignSidecars(fc *folderContents) {
+	mediaNames := make([]string, len(fc.mediaEntries))
+	for i, me := range fc.mediaEntries {
+		mediaNames[i] = me.basename
+	}
+
+	// The same filename can appear in several zips with different sidecars, so
+	// keep every candidate. Sorted order keeps the result deterministic.
+	sidecars := make(map[string][]*zipEntry) // NFC media filename -> candidates
+	for _, jsonBase := range slices.Sorted(maps.Keys(fc.jsonEntries)) {
+		if matched := matchJSONToMedia(jsonBase, mediaNames); matched != "" {
+			name := norm.NFC.String(matched)
+			sidecars[name] = append(sidecars[name], fc.jsonEntries[jsonBase]...)
 		}
 	}
-	for _, me := range entries {
-		if me.jsonEntry != nil {
-			continue
+
+	for _, me := range fc.mediaEntries {
+		candidates := sidecars[norm.NFC.String(me.basename)]
+		if len(candidates) == 0 {
+			candidates = sidecars[originalOfEdited(me.basename)]
 		}
-		if original := originalOfEdited(me.basename); original != "" {
-			me.jsonEntry = sidecars[original]
+		me.jsonEntry = pickSidecar(candidates, me.zipPath)
+	}
+}
+
+// pickSidecar returns the candidate from the given zip, or the first one if that
+// zip has none. Returns nil if there are no candidates.
+func pickSidecar(candidates []*zipEntry, zipPath string) *zipEntry {
+	for _, ze := range candidates {
+		if ze.zipPath == zipPath {
+			return ze
 		}
 	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return nil
 }
 
 // scanOneZip scans a single zip file and adds its media and JSON entries to
