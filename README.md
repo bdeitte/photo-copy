@@ -225,12 +225,12 @@ All transfers are resumable — re-running the same command picks up where it le
 - **Flickr downloads** — A `transfer.log` in the output directory tracks downloaded files. Already-downloaded files are skipped.
 - **Google Photos uploads** — An upload log tracks completed uploads. Files in subdirectories are tracked by relative path.
 - **S3** — Handled by rclone, which compares source and destination and only transfers changed or missing files.
-- **iCloud downloads** — Handled by icloudpd, which skips files already in the output directory by filename.
-- **iCloud uploads** — Each run imports all files; Photos.app deduplicates automatically.
+- **iCloud downloads** — Handled by icloudpd, which skips files already in the output directory. Files are saved in year/month/day folders.
+- **iCloud uploads** — Each run checks all files again. osxphotos skips files that are already in the Photos library (`--skip-dups`, exact matches only).
 
 Failed files are not marked as completed, so re-running retries them automatically.
 
-**Duplicates in resumable transfers:** Resumable transfers skip files completed in the current run. Flickr and Google Photos uploads do not check whether a file already exists in the service — re-uploading the same files creates duplicates. S3 avoids this via rclone's file comparison. iCloud uploads rely on Photos.app deduplication. Google Takeout import renames on filename collision (e.g., `photo_1.jpg`).
+**Duplicates in resumable transfers:** Resumable transfers skip files completed in the current run. Flickr and Google Photos uploads do not check whether a file already exists in the service — re-uploading the same files creates duplicates. S3 avoids this via rclone's file comparison. iCloud uploads skip exact duplicates of files already in the Photos library. Google Takeout import renames on filename collision (e.g., `photo_1.jpg`).
 
 ### Rate limiting and retry
 

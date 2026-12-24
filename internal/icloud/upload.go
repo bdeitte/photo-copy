@@ -1,17 +1,17 @@
 package icloud
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/briandeitte/photo-copy/internal/daterange"
+	"github.com/briandeitte/photo-copy/internal/logging"
 	"github.com/briandeitte/photo-copy/internal/media"
 	"github.com/briandeitte/photo-copy/internal/mediadate"
 	"github.com/briandeitte/photo-copy/internal/transfer"
@@ -30,7 +30,13 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		return result, err
 	}
 
-	files, err := collectFiles(inputDir, limit, dateRange)
+	// osxphotos output is matched against these paths, so make them absolute.
+	absDir, err := filepath.Abs(inputDir)
+	if err != nil {
+		return result, fmt.Errorf("resolving input directory: %w", err)
+	}
+
+	files, err := collectFiles(absDir, limit, dateRange)
 	if err != nil {
 		return result, fmt.Errorf("scanning files: %w", err)
 	}
@@ -38,7 +44,7 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	// Log subdirectories found
 	seenDirs := make(map[string]bool)
 	for _, f := range files {
-		rel, relErr := filepath.Rel(inputDir, f)
+		rel, relErr := filepath.Rel(absDir, f)
 		if relErr != nil {
 			continue
 		}
@@ -55,11 +61,11 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		return result, nil
 	}
 
-	total := len(files)
-	c.log.Info("found %d files to import into Photos.app", total)
+	// Any file osxphotos does not report on then shows up as a warning.
+	result.Expected = len(files)
+	c.log.Info("found %d files to import into Photos.app", len(files))
 
-	estimator := transfer.NewEstimator()
-	imported := 0
+	tracker := &importTracker{log: c.log, result: result, estimator: transfer.NewEstimator()}
 
 	// Batch files to avoid exceeding OS ARG_MAX limit (~256KB on macOS).
 	for i := 0; i < len(files); i += uploadBatchSize {
@@ -67,11 +73,14 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		if end > len(files) {
 			end = len(files)
 		}
-		batch := files[i:end]
+		tracker.files = files[i:end]
+		tracker.group = nil
 
-		if err := c.runImportBatch(ctx, osxphotosPath, batch, result, estimator, &imported, total); err != nil {
+		args := buildUploadArgs(tracker.files)
+		c.log.Debug("running: %s %s", osxphotosPath, strings.Join(args, " "))
+		if err := runTool(ctx, osxphotosPath, args, tracker.handleLine); err != nil {
 			result.Finish()
-			return result, err
+			return result, fmt.Errorf("osxphotos failed: %w", err)
 		}
 	}
 
@@ -83,68 +92,11 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 // to avoid exceeding the OS ARG_MAX limit (~256KB on macOS).
 const uploadBatchSize = 500
 
-func (c *Client) runImportBatch(ctx context.Context, osxphotosPath string, files []string, result *transfer.Result, estimator *transfer.Estimator, imported *int, total int) error {
-	args := buildUploadArgs(files, c.log.IsDebug())
-	c.log.Debug("running: %s %s", osxphotosPath, strings.Join(args, " "))
-
-	cmd := exec.CommandContext(ctx, osxphotosPath, args...)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("creating stdout pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting osxphotos: %w", err)
-	}
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, bufio.MaxScanTokenSize), 1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		if filename := parseImportLine(line); filename != "" {
-			*imported++
-			estimator.Tick()
-			remaining := total - *imported
-			c.log.Info("[%d/%d] %suploaded %s", *imported, total, estimator.Estimate(remaining), filename)
-			result.RecordSuccess(0)
-			continue
-		}
-
-		if filename, reason := parseImportError(line); reason != "" {
-			c.log.Error("osxphotos: %s", line)
-			result.RecordError(filename, reason)
-			continue
-		}
-
-		c.log.Debug("osxphotos: %s", line)
-	}
-
-	if err := scanner.Err(); err != nil {
-		_ = cmd.Wait()
-		return fmt.Errorf("reading osxphotos output: %w", err)
-	}
-
-	if err := cmd.Wait(); err != nil {
-		return fmt.Errorf("osxphotos failed: %w", err)
-	}
-
-	return nil
-}
-
-func buildUploadArgs(files []string, debug bool) []string {
-	args := []string{"import"}
-
-	if debug {
-		args = append(args, "--verbose")
-	}
-
-	args = append(args, "--")
-	args = append(args, files...)
-
-	return args
+func buildUploadArgs(files []string) []string {
+	// --verbose makes osxphotos report each file. --skip-dups is needed because it
+	// otherwise imports files that are already in the library again.
+	args := []string{"import", "--verbose", "--no-progress", "--skip-dups", "--"}
+	return append(args, files...)
 }
 
 // collectFiles walks inputDir and returns paths of supported media files,
@@ -181,31 +133,88 @@ func collectFiles(inputDir string, limit int, dateRange *daterange.DateRange) ([
 	return files, err
 }
 
-// importLineRe matches osxphotos import output like "Imported /path/to/file" or "Importing /path/to/file".
-// Anchored to avoid false positives on summary lines like "5 imported, 0 skipped".
-var importLineRe = regexp.MustCompile(`(?i)^(?:imported|importing)\s+(\S+)`)
+// osxphotos puts an emoji before any line that contains "error" or "warning",
+// even in a filename, so these allow leading symbols.
+var (
+	importStartRe = regexp.MustCompile(`^\W*Importing (.+) \(\d+/\d+\)$`)
+	importedRe    = regexp.MustCompile(`^\W*Imported (.+) with UUID \S+$`)
+	duplicateRe   = regexp.MustCompile(`^\W*Skipping duplicate (.+)$`)
+	importErrorRe = regexp.MustCompile(`^\W*Error importing file (.+)$`)
+)
 
-func parseImportLine(line string) string {
-	m := importLineRe.FindStringSubmatch(line)
-	if m == nil {
-		return ""
-	}
-	return filepath.Base(m[1])
+// importTracker records per-file results from osxphotos output.
+//
+// osxphotos imports related files, such as a live photo's image and video, as one
+// group. It lists the whole group when it starts but names only the first file in
+// the outcome, so the group has to be remembered to count every file.
+type importTracker struct {
+	log       *logging.Logger
+	result    *transfer.Result
+	estimator *transfer.Estimator
+	files     []string // files passed to the current osxphotos run
+	group     []string // names of the files being imported
 }
 
-// importErrorRe matches osxphotos error lines like "Error importing /path/to/file: reason"
-// or "Failed to import /path/to/file: reason".
-var importErrorRe = regexp.MustCompile(`(?i)(?:error|failed)\s+(?:importing|to import)\s+([^\s:]+)(?::\s*(.*))?`)
+func (t *importTracker) handleLine(line string) {
+	if m := importStartRe.FindStringSubmatch(line); m != nil {
+		t.group = groupNames(m[1], t.files)
+		t.log.Debug("osxphotos: %s", line)
+		return
+	}
+	if m := importedRe.FindStringSubmatch(line); m != nil {
+		for _, name := range t.takeGroup(m[1]) {
+			t.result.RecordSuccess(0)
+			t.logProgress("uploaded", name)
+		}
+		return
+	}
+	if m := duplicateRe.FindStringSubmatch(line); m != nil {
+		for _, name := range t.takeGroup(m[1]) {
+			t.result.RecordSkip(1)
+			t.logProgress("already in Photos, skipped", name)
+		}
+		return
+	}
+	if m := importErrorRe.FindStringSubmatch(line); m != nil {
+		t.log.Error("osxphotos: %s", line)
+		for _, name := range t.takeGroup(m[1]) {
+			t.result.RecordError(name, "osxphotos could not import this file")
+		}
+		return
+	}
+	t.log.Debug("osxphotos: %s", line)
+}
 
-func parseImportError(line string) (filename, reason string) {
-	m := importErrorRe.FindStringSubmatch(line)
-	if m == nil {
-		return "", ""
+func (t *importTracker) logProgress(action, name string) {
+	t.estimator.Tick()
+	done := t.result.Succeeded + t.result.Skipped + t.result.Failed
+	t.log.Info("[%d/%d] %s%s %s", done, t.result.Expected, t.estimator.Estimate(t.result.Expected-done), action, name)
+}
+
+// takeGroup returns and clears the current group. If the group is unknown, it
+// returns just the name given in the outcome line.
+func (t *importTracker) takeGroup(name string) []string {
+	group := t.group
+	t.group = nil
+	if len(group) == 0 {
+		return []string{name}
 	}
-	filename = filepath.Base(m[1])
-	reason = line
-	if len(m) > 2 && m[2] != "" {
-		reason = m[2]
+	return group
+}
+
+// groupNames splits a comma-separated list of paths into base names. It matches
+// against the known files because filenames can contain commas themselves.
+func groupNames(list string, files []string) []string {
+	var names []string
+	for list != "" {
+		i := slices.IndexFunc(files, func(f string) bool {
+			return list == f || strings.HasPrefix(list, f+", ")
+		})
+		if i < 0 {
+			return names
+		}
+		names = append(names, filepath.Base(files[i]))
+		list = strings.TrimPrefix(list[len(files[i]):], ", ")
 	}
-	return filename, reason
+	return names
 }
