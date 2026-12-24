@@ -32,64 +32,88 @@ var editedSuffixes = []string{
 	"-ha editado",  // Spanish
 }
 
-// bracketSwapRe matches Google's bracket-swapped JSON naming:
-// image.jpg(11).json comes from image(11).jpg
-var bracketSwapRe = regexp.MustCompile(`^(.+)(\.\w+)(\(\d+\))\.json$`)
+// supplementalSuffix is what newer Takeout exports add between the media
+// filename and ".json". Long sidecar names are cut short, so any leading part of
+// it can appear, down to a single ".".
+const supplementalSuffix = ".supplemental-metadata"
+
+// counterRe matches the "(n)" Google appends to tell duplicate filenames apart.
+var counterRe = regexp.MustCompile(`^(.+)(\(\d+\))$`)
+
+// trimSupplemental removes a complete or cut-off supplementalSuffix from the end
+// of a sidecar name.
+func trimSupplemental(name string) string {
+	if i := strings.LastIndex(name, "."); i > 0 && strings.HasPrefix(supplementalSuffix, name[i:]) {
+		return name[:i]
+	}
+	return name
+}
 
 // matchJSONToMedia finds the media filename that a JSON sidecar belongs to.
 // Returns empty string if no match is found.
-// Rules applied in order: direct match, truncated (46-char), bracket swap,
-// then edited-suffix variants of each.
 //
 // Google Takeout uses two sidecar naming formats:
 //   - Old: "photo.jpg.json"
 //   - New: "photo.jpg.supplemental-metadata.json"
+//
+// Three rules apply to both:
+//   - The name before ".json" is cut to 46 characters, which can remove part of
+//     the supplemental suffix or of the media filename itself.
+//   - The counter of a duplicate moves to the end: "photo(1).jpg" has the sidecar
+//     "photo.jpg(1).json" or "photo.jpg.supplemental-metadata(1).json".
+//   - An edited file ("photo-edited.jpg") has no sidecar of its own. It is only
+//     returned here when the original is absent; see shareSidecarsWithEdited.
 func matchJSONToMedia(jsonName string, mediaNames []string) string {
-	if !strings.HasSuffix(strings.ToLower(jsonName), ".json") {
+	const jsonExt = ".json"
+	if !strings.HasSuffix(strings.ToLower(jsonName), jsonExt) {
 		return ""
 	}
+	fullBase := jsonName[:len(jsonName)-len(jsonExt)]
 
-	// Normalize supplemental-metadata sidecars to the old ".json" format.
-	// Google Takeout uses ".supplemental-metadata.json" but truncates long
-	// filenames, producing variants like ".supplemental-metada.json",
-	// ".supplemental-met.json", or even ".supplemental-.json". Strip
-	// the ".supplemental-*" portion between the media extension and ".json".
-	normalizedJSON := jsonName
-	base := strings.TrimSuffix(normalizedJSON, ".json")
-	if i := strings.LastIndex(base, ".supplemental-"); i >= 0 {
-		normalizedJSON = base[:i] + ".json"
+	// Move a counter from the end of the sidecar name to before the media
+	// extension: "photo.jpg.supplemental-metadata(1)" -> "photo(1).jpg".
+	mediaName := trimSupplemental(fullBase)
+	swappedStem := ""
+	if m := counterRe.FindStringSubmatch(mediaName); m != nil {
+		name := trimSupplemental(m[1])
+		ext := filepath.Ext(name)
+		swappedStem = strings.TrimSuffix(name, ext) + m[2]
+		mediaName = swappedStem + ext
 	}
 
-	// Try direct match and its edited variants
-	directBase := strings.TrimSuffix(normalizedJSON, filepath.Ext(normalizedJSON)) // strips .json
-	if m := findMedia(directBase, mediaNames); m != "" {
+	if m := findMedia(mediaName, mediaNames); m != "" {
 		return m
 	}
 
-	// Google truncates JSON sidecar base names to 46 characters.
-	if utf8.RuneCountInString(directBase) == 46 {
-		if m := findMediaByPrefix(directBase, mediaNames); m != "" {
+	// The media filename itself may have been cut off, so match on what is left.
+	if utf8.RuneCountInString(fullBase) == 46 {
+		if m := findMediaByPrefix(fullBase, mediaNames); m != "" {
 			return m
 		}
-	}
-
-	// Try bracket swap: image.jpg(11).json -> image(11).jpg
-	if m := bracketSwapRe.FindStringSubmatch(normalizedJSON); m != nil {
-		// m[1]="image", m[2]=".jpg", m[3]="(11)"
-		swapped := m[1] + m[3] + m[2] // "image(11).jpg"
-		if match := findMedia(swapped, mediaNames); match != "" {
-			return match
-		}
-		// Truncated + bracket-swapped: if the JSON base was 46 runes (truncated),
-		// also try prefix matching on the swapped stem (m[1]+m[3]).
-		if utf8.RuneCountInString(directBase) == 46 {
-			swappedStem := m[1] + m[3]
-			if match := findMediaByPrefix(swappedStem, mediaNames); match != "" {
-				return match
-			}
+		if swappedStem != "" {
+			return findMediaByPrefix(swappedStem, mediaNames)
 		}
 	}
 
+	return ""
+}
+
+// originalOfEdited returns the filename an edited copy was made from, such as
+// "photo.jpg" for "photo-edited.jpg" or "photo(1).jpg" for "photo-edited(1).jpg".
+// Returns empty string if name has no edited suffix.
+func originalOfEdited(name string) string {
+	name = norm.NFC.String(name)
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	counter := ""
+	if m := counterRe.FindStringSubmatch(stem); m != nil {
+		stem, counter = m[1], m[2]
+	}
+	for _, suffix := range editedSuffixes {
+		if original, ok := strings.CutSuffix(stem, norm.NFC.String(suffix)); ok {
+			return original + counter + ext
+		}
+	}
 	return ""
 }
 
@@ -251,6 +275,8 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 			}
 		}
 
+		shareSidecarsWithEdited(fc.mediaEntries)
+
 		for _, me := range fc.mediaEntries {
 			allMedia = append(allMedia, me)
 			if !me.isYearFolder {
@@ -271,6 +297,25 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 	}
 
 	return &scanIndex{media: allMedia}, nil
+}
+
+// shareSidecarsWithEdited gives edited copies that have no sidecar the one that
+// belongs to their original in the same folder.
+func shareSidecarsWithEdited(entries []*mediaEntry) {
+	sidecars := make(map[string]*zipEntry)
+	for _, me := range entries {
+		if me.jsonEntry != nil {
+			sidecars[norm.NFC.String(me.basename)] = me.jsonEntry
+		}
+	}
+	for _, me := range entries {
+		if me.jsonEntry != nil {
+			continue
+		}
+		if original := originalOfEdited(me.basename); original != "" {
+			me.jsonEntry = sidecars[original]
+		}
+	}
 }
 
 // scanOneZip scans a single zip file and adds its media and JSON entries to

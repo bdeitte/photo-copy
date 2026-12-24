@@ -1039,3 +1039,118 @@ func TestImportTakeout_LegacyImportLog(t *testing.T) {
 		})
 	}
 }
+
+func TestImportTakeout_SidecarMatching(t *testing.T) {
+	const (
+		firstTaken  = 1500000000
+		secondTaken = 1600000000
+	)
+	sidecar := func(ts int64) string {
+		return fmt.Sprintf(`{"photoTakenTime":{"timestamp":"%d"}}`, ts)
+	}
+	uuidName := "3F2504E0-4F89-11D3-9A0C-0305E82C3301.png"
+
+	tests := []struct {
+		name     string
+		sidecars map[string]int64 // sidecar filename -> photoTakenTime
+		want     map[string]int64 // media filename -> expected mtime
+	}{
+		{
+			name:     "sidecar name cut off inside supplemental",
+			sidecars: map[string]int64{(uuidName + ".supplemental-metadata")[:46] + ".json": firstTaken},
+			want:     map[string]int64{uuidName: firstTaken},
+		},
+		{
+			name:     "sidecar name cut off after the dot",
+			sidecars: map[string]int64{"photo.png..json": firstTaken},
+			want:     map[string]int64{"photo.png": firstTaken},
+		},
+		{
+			name: "numbered supplemental sidecars",
+			sidecars: map[string]int64{
+				"IMG.png.supplemental-metadata.json":    firstTaken,
+				"IMG.png.supplemental-metadata(1).json": secondTaken,
+			},
+			want: map[string]int64{"IMG.png": firstTaken, "IMG(1).png": secondTaken},
+		},
+		{
+			name:     "edited copy shares the original's sidecar",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata.json": firstTaken},
+			want:     map[string]int64{"IMG.png": firstTaken, "IMG-edited.png": firstTaken},
+		},
+		{
+			name: "numbered edited copy shares the numbered original's sidecar",
+			sidecars: map[string]int64{
+				"IMG.png.supplemental-metadata.json":    firstTaken,
+				"IMG.png.supplemental-metadata(1).json": secondTaken,
+			},
+			want: map[string]int64{
+				"IMG.png": firstTaken, "IMG(1).png": secondTaken, "IMG-edited(1).png": secondTaken,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			takeoutDir := t.TempDir()
+			outputDir := t.TempDir()
+			files := make(map[string]string)
+			for name, ts := range tt.sidecars {
+				files["Google Photos/Trip/"+name] = sidecar(ts)
+			}
+			for name := range tt.want {
+				files["Google Photos/Trip/"+name] = "data"
+			}
+			createTestZip(t, takeoutDir, files)
+
+			result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, false)
+			if err != nil {
+				t.Fatalf("import failed: %v", err)
+			}
+			if len(result.Warnings) != 0 {
+				t.Errorf("unexpected warnings: %v", result.Warnings)
+			}
+			for name, ts := range tt.want {
+				info, err := os.Stat(filepath.Join(outputDir, "Trip", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.ModTime().Unix(); got != ts {
+					t.Errorf("%s mtime = %d, want %d", name, got, ts)
+				}
+			}
+		})
+	}
+}
+
+func TestMatchJSONToMedia_NumberedSidecarNotAppliedToOriginal(t *testing.T) {
+	media := []string{"IMG.jpg"}
+	if got := matchJSONToMedia("IMG.jpg.supplemental-metadata(1).json", media); got != "" {
+		t.Errorf("matchJSONToMedia() = %q, want no match", got)
+	}
+}
+
+func TestImportTakeout_WarnsAboutMissingSidecars(t *testing.T) {
+	takeoutDir := t.TempDir()
+	createTestZip(t, takeoutDir, map[string]string{
+		"Google Photos/Trip/a.png":      "data",
+		"Google Photos/Trip/b.png":      "data",
+		"Google Photos/Trip/c.png":      "data",
+		"Google Photos/Trip/c.png.json": `{"photoTakenTime":{"timestamp":"1500000000"}}`,
+	})
+
+	result, err := ImportTakeout(context.Background(), takeoutDir, t.TempDir(), nil, false)
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0].Message, "2 files had no matching metadata") {
+		t.Errorf("warnings = %v, want one for 2 files without metadata", result.Warnings)
+	}
+
+	result, err = ImportTakeout(context.Background(), takeoutDir, t.TempDir(), nil, true)
+	if err != nil {
+		t.Fatalf("import with noMetadata failed: %v", err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Errorf("noMetadata should not warn about sidecars, got %v", result.Warnings)
+	}
+}

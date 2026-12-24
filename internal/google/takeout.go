@@ -129,6 +129,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 	}
 
 	estimator := transfer.NewEstimator()
+	missingSidecars := 0
 
 	// Phase 2: extract entries, one zip at a time.
 	for _, g := range groups {
@@ -276,6 +277,9 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				if me.jsonEntry != nil {
 					jd = jsonData[me.jsonEntry.entryName]
 				}
+				if jd == nil {
+					missingSidecars++
+				}
 				photoDate = applyTakeoutMetadata(log, me, destPath, jd)
 			}
 
@@ -302,6 +306,12 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 		}
 
 		_ = r.Close()
+	}
+
+	if missingSidecars > 0 {
+		result.Warnings = append(result.Warnings, transfer.ValidationWarning{
+			Message: fmt.Sprintf("%d files had no matching metadata in the Takeout export, so their dates and titles were not set (use --debug to list them)", missingSidecars),
+		})
 	}
 
 	result.Finish()
