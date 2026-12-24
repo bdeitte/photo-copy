@@ -51,8 +51,8 @@ func trimSupplemental(name string) string {
 	return name
 }
 
-// matchJSONToMedia finds the media filename that a JSON sidecar belongs to.
-// Returns empty string if no match is found.
+// matchJSONToMedia finds the media filename that a JSON sidecar describes.
+// Returns empty string if it describes none of mediaNames.
 //
 // Google Takeout uses two sidecar naming formats:
 //   - Old: "photo.jpg.json"
@@ -63,8 +63,9 @@ func trimSupplemental(name string) string {
 //     the supplemental suffix or of the media filename itself.
 //   - The counter of a duplicate moves to the end: "photo(1).jpg" has the sidecar
 //     "photo.jpg(1).json" or "photo.jpg.supplemental-metadata(1).json".
-//   - An edited file ("photo-edited.jpg") has no sidecar of its own. It is only
-//     returned here when the original is absent; see assignSidecars.
+//   - An edited file ("photo-edited.jpg") has no sidecar of its own; the sidecar
+//     describes its original. The original's name is returned even if only edited
+//     copies are present, so that all of them can find it; see assignSidecars.
 func matchJSONToMedia(jsonName string, mediaNames []string) string {
 	const jsonExt = ".json"
 	if !strings.HasSuffix(strings.ToLower(jsonName), jsonExt) {
@@ -120,9 +121,9 @@ func originalOfEdited(name string) string {
 	return ""
 }
 
-// findMedia checks if baseName matches a media file directly, or with an
-// edited suffix stripped. baseName should be the full media filename the JSON
-// refers to (e.g., "photo.jpg").
+// findMedia returns the name in mediaNames equal to baseName, or baseName itself
+// if only an edited copy of it is present. baseName should be the full media
+// filename the JSON refers to (e.g., "photo.jpg").
 func findMedia(baseName string, mediaNames []string) string {
 	normalized := norm.NFC.String(baseName)
 	for _, m := range mediaNames {
@@ -131,33 +132,40 @@ func findMedia(baseName string, mediaNames []string) string {
 		}
 	}
 
-	// The sidecar names the original, but only an edited copy may be present.
 	for _, m := range mediaNames {
 		if originalOfEdited(m) == normalized {
-			return m
+			return normalized
 		}
 	}
 
 	return ""
 }
 
-// findMediaByPrefix matches a truncated JSON base (46 chars) as a prefix of media filenames.
+// findMediaByPrefix matches a truncated JSON base (46 chars) as a prefix of media
+// filenames. Unedited files come first, then the originals of edited copies. An
+// edited copy's own name is the last resort.
 func findMediaByPrefix(prefix string, mediaNames []string) string {
 	normalizedPrefix := norm.NFC.String(prefix)
+	editedMatch := ""
 	for _, m := range mediaNames {
-		if strings.HasPrefix(norm.NFC.String(m), normalizedPrefix) {
+		if !strings.HasPrefix(norm.NFC.String(m), normalizedPrefix) {
+			continue
+		}
+		if originalOfEdited(m) == "" {
 			return m
+		}
+		if editedMatch == "" {
+			editedMatch = m
 		}
 	}
 
-	// Also try the names that edited copies were made from.
 	for _, m := range mediaNames {
 		if original := originalOfEdited(m); original != "" && strings.HasPrefix(original, normalizedPrefix) {
-			return m
+			return original
 		}
 	}
 
-	return ""
+	return editedMatch
 }
 
 // yearFolderRe matches Google Takeout's date-based folder names like "Photos from 2022".

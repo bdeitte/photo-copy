@@ -1084,6 +1084,19 @@ func TestImportTakeout_SidecarMatching(t *testing.T) {
 			want:     map[string]int64{"IMG-edited(1).png": firstTaken},
 		},
 		{
+			name:     "both numbered edited forms without their original",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata(1).json": firstTaken},
+			want:     map[string]int64{"IMG-edited(1).png": firstTaken, "IMG(1)-edited.png": firstTaken},
+		},
+		{
+			name:     "both numbered edited forms with a cut-off sidecar name",
+			sidecars: map[string]int64{strings.Repeat("a", 41) + ".p(1).json": firstTaken},
+			want: map[string]int64{
+				strings.Repeat("a", 41) + "-edited(1).png": firstTaken,
+				strings.Repeat("a", 41) + "(1)-edited.png": firstTaken,
+			},
+		},
+		{
 			name:     "edited copy of a numbered file without its original",
 			sidecars: map[string]int64{"IMG.png.supplemental-metadata(1).json": firstTaken},
 			want:     map[string]int64{"IMG(1)-edited.png": firstTaken},
