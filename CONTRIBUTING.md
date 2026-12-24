@@ -8,7 +8,7 @@ See [CLAUDE.md](CLAUDE.md#architecture) for architecture details.
 
 ## Build
 
-Requires Go 1.25+.
+Requires Go 1.26+.
 
 ```bash
 go build -o photo-copy ./cmd/photo-copy

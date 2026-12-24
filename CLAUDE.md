@@ -6,7 +6,7 @@ After any loop of work, always commit the changes. This allows usage of roborev 
 
 ## Build & Run
 
-Go version: 1.25 (see `go.mod`).
+Go version: 1.26 (see `go.mod`).
 
 ```bash
 go build -o photo-copy ./cmd/photo-copy     # build binary

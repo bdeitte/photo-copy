@@ -18,7 +18,7 @@ photo-copy transfers files and embedded metadata (dates, titles, descriptions, t
 
 :warning: Google Photos, Flickr, and S3 support are fairly well-tested and have been used by me, but they don't support albums. iCloud support is in here too, but it hasn't been tested.
 
-Requires Go 1.25+. Build the binary first:
+Requires Go 1.26+. Build the binary first:
 ```bash
 # Or setup.bat on Windows
 ./setup.sh
