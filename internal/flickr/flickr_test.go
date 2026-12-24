@@ -16,7 +16,7 @@ import (
 
 func TestLoadTransferLog_Empty(t *testing.T) {
 	tmpDir := t.TempDir()
-	log, err := loadTransferLog(filepath.Join(tmpDir, "transfer.log"))
+	log, _, err := loadTransferLog(filepath.Join(tmpDir, "transfer.log"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -36,7 +36,7 @@ func TestTransferLog_SaveAndLoad(t *testing.T) {
 		t.Fatalf("append failed: %v", err)
 	}
 
-	log, err := loadTransferLog(logPath)
+	log, _, err := loadTransferLog(logPath)
 	if err != nil {
 		t.Fatalf("load failed: %v", err)
 	}
@@ -59,7 +59,7 @@ func TestTransferLog_BackwardCompatibility(t *testing.T) {
 		t.Fatalf("append failed: %v", err)
 	}
 
-	log, err := loadTransferLog(logPath)
+	log, _, err := loadTransferLog(logPath)
 	if err != nil {
 		t.Fatalf("load failed: %v", err)
 	}
@@ -96,28 +96,6 @@ func TestExtensionFromURL(t *testing.T) {
 			got := extensionFromURL(tt.url, tt.defaultExt)
 			if got != tt.want {
 				t.Errorf("extensionFromURL(%q, %q) = %q, want %q", tt.url, tt.defaultExt, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestDefaultExtForLabel(t *testing.T) {
-	tests := []struct {
-		label string
-		want  string
-	}{
-		{"Original", ".jpg"},
-		{"Large", ".jpg"},
-		{"Video Original", ".mp4"},
-		{"Video Player", ".mp4"},
-		{"Video Large", ".mp4"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.label, func(t *testing.T) {
-			got := defaultExtForLabel(tt.label)
-			if got != tt.want {
-				t.Errorf("defaultExtForLabel(%q) = %q, want %q", tt.label, got, tt.want)
 			}
 		})
 	}

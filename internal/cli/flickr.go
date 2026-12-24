@@ -122,7 +122,9 @@ func validateFlickrTransferLog(result *transfer.Result, outputDir string, log *l
 		if entry == "" {
 			continue
 		}
-		if _, ok := filesByPrefix[entry]; !ok {
+		// Entries are a photo ID, or a filename starting with it.
+		id, _, _ := strings.Cut(strings.TrimPrefix(entry, flickr.ReducedLogPrefix), "_")
+		if _, ok := filesByPrefix[id]; !ok {
 			result.Warnings = append(result.Warnings, transfer.ValidationWarning{
 				File:    entry,
 				Message: fmt.Sprintf("transfer log entry %q has no matching file on disk", entry),
