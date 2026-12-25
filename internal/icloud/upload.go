@@ -65,7 +65,7 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	result.Expected = len(files)
 	c.log.Info("found %d files to import into Photos.app", len(files))
 
-	tracker := &importTracker{log: c.log, result: result, estimator: transfer.NewEstimator()}
+	tracker := &importTracker{log: c.log, result: result, dir: absDir, estimator: transfer.NewEstimator()}
 
 	// Batch files to avoid exceeding OS ARG_MAX limit (~256KB on macOS).
 	for i := 0; i < len(files); i += c.batchSize {
@@ -154,15 +154,16 @@ type importTracker struct {
 	log       *logging.Logger
 	result    *transfer.Result
 	estimator *transfer.Estimator
+	dir       string   // directory being uploaded; files are reported relative to it
 	files     []string // files passed to the current osxphotos run
-	group     []string // names of the files being imported
+	group     []string // relative paths of the files being imported
 	match     string   // library items that the current file is a duplicate of
 	unchecked int      // files skipped without being compared with the library
 }
 
 func (t *importTracker) handleLine(line string) {
 	if m := importStartRe.FindStringSubmatch(line); m != nil {
-		t.group = groupNames(m[1], t.files)
+		t.group = groupPaths(m[1], t.files, t.dir)
 		t.match = ""
 		t.log.Debug("osxphotos: %s", line)
 		return
@@ -242,19 +243,24 @@ func (t *importTracker) takeGroup(name string) []string {
 	return group
 }
 
-// groupNames splits a comma-separated list of paths into base names. It matches
+// groupPaths splits a comma-separated list of paths and makes them relative to
+// dir, since files in different subdirectories can share a name. It matches
 // against the known files because filenames can contain commas themselves.
-func groupNames(list string, files []string) []string {
-	var names []string
+func groupPaths(list string, files []string, dir string) []string {
+	var paths []string
 	for list != "" {
 		i := slices.IndexFunc(files, func(f string) bool {
 			return list == f || strings.HasPrefix(list, f+", ")
 		})
 		if i < 0 {
-			return names
+			return paths
 		}
-		names = append(names, filepath.Base(files[i]))
+		path, err := filepath.Rel(dir, files[i])
+		if err != nil {
+			path = files[i]
+		}
+		paths = append(paths, path)
 		list = strings.TrimPrefix(list[len(files[i]):], ", ")
 	}
-	return names
+	return paths
 }

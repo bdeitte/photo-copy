@@ -181,3 +181,37 @@ echo 'Skipping duplicate IMG_1.heic'
 		"IMG_1.mov: not checked, skipped along with IMG_1.heic\n",
 		warning)
 }
+
+// Cameras reuse filenames, so the report has to tell apart files with the same
+// name in different subdirectories.
+func TestICloudUpload_ReportUsesRelativePaths(t *testing.T) {
+	requireICloudUpload(t)
+	inputDir := t.TempDir()
+	setTestEnv(t, t.TempDir())
+	for _, name := range []string{"2023/IMG_1.heic", "2023/IMG_1.mov", "2024/IMG_1.heic"} {
+		path := filepath.Join(inputDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, testImageData, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installFakeICloudTool(t, "PHOTO_COPY_OSXPHOTOS_PATH", `
+echo "Importing $6, $7 (1/2)"
+echo 'File IMG_1.heic appears to be a duplicate of photos in the library: IMG_1.heic (2222) added 2024-01-01 '
+echo 'Skipping duplicate IMG_1.heic'
+echo "Importing $8 (2/2)"
+echo 'Error importing file IMG_1.heic'
+`)
+
+	err, stderr := executeCmdCapture(t, "icloud", "upload", inputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContainsAll(t, stderr, "not checked, skipped 2023/IMG_1.mov (along with 2023/IMG_1.heic)")
+	assertContainsAll(t, readReport(t, inputDir),
+		"\n2023/IMG_1.heic: matches IMG_1.heic (2222) added 2024-01-01\n",
+		"\n2023/IMG_1.mov: not checked, skipped along with 2023/IMG_1.heic\n",
+		"\n2024/IMG_1.heic: osxphotos could not import this file\n")
+}
