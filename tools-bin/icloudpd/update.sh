@@ -18,9 +18,64 @@ for bin in "$BIN_DIR"/icloudpd-*; do
 done
 CURRENT_VERSION="${CURRENT_VERSION:-unknown}"
 
-if [ "$CURRENT_VERSION" = "$ICLOUDPD_VERSION" ]; then
+BASE_URL="https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases/download/v${ICLOUDPD_VERSION}"
+
+# Sets ASSET_STATUS and ASSET_SIZE from the headers of the final response, after redirects.
+check_asset() {
+    local headers
+    headers=$(curl -sIL "${BASE_URL}/icloudpd-${ICLOUDPD_VERSION}-$1" | tr -d '\r') || true
+    ASSET_STATUS=$(awk '/^HTTP\// { s = $2 } END { print s }' <<< "$headers")
+    ASSET_SIZE=$(awk '/^HTTP\// { n = "" } tolower($1) == "content-length:" { n = $2 } END { print n }' <<< "$headers")
+}
+
+# Clears UP_TO_DATE if a bundled binary is missing or its size differs from the checked asset.
+compare_size() {
+    local size
+    size=$(wc -c 2>/dev/null < "$BIN_DIR/$1" | tr -d ' ') || true
+    if [ -z "$size" ] || [ "$size" != "$ASSET_SIZE" ]; then
+        UP_TO_DATE=false
+    fi
+}
+
+# Only binaries for this platform can report their version, so also compare the size of
+# every binary. This repairs an earlier update that stopped partway.
+UP_TO_DATE=true
+if [ "$CURRENT_VERSION" != "$ICLOUDPD_VERSION" ]; then
+    UP_TO_DATE=false
+fi
+
+# Check every asset before downloading any, so that a missing one does not leave
+# the bundled binaries at mixed versions.
+for asset in linux-amd64 linux-arm64 macos-amd64 windows-amd64.exe; do
+    check_asset "$asset"
+    if [ "$ASSET_STATUS" != "200" ]; then
+        echo "Error: icloudpd $ICLOUDPD_VERSION $asset is not available (HTTP ${ASSET_STATUS:-error}). No binaries were changed." >&2
+        exit 1
+    fi
+    compare_size "icloudpd-${asset/macos/darwin}"
+done
+
+# Older releases have no macOS arm64 binary. Use the amd64 one in its place, which
+# runs via Rosetta 2, so that an arm64 binary from another version is not left behind.
+MACOS_ARM64_ASSET="macos-arm64"
+check_asset "$MACOS_ARM64_ASSET"
+if [ "$ASSET_STATUS" = "404" ]; then
+    echo "icloudpd $ICLOUDPD_VERSION has no macOS arm64 binary; using the amd64 one (runs via Rosetta 2)."
+    MACOS_ARM64_ASSET="macos-amd64"
+    check_asset "$MACOS_ARM64_ASSET"
+fi
+if [ "$ASSET_STATUS" != "200" ]; then
+    echo "Error: could not check for the macOS arm64 binary (HTTP ${ASSET_STATUS:-error}). No binaries were changed." >&2
+    exit 1
+fi
+compare_size "icloudpd-darwin-arm64"
+
+if [ "$UP_TO_DATE" = true ]; then
     echo "Already at icloudpd $ICLOUDPD_VERSION — nothing to do."
     exit 0
+fi
+if [ "$CURRENT_VERSION" = "$ICLOUDPD_VERSION" ]; then
+    echo "Some bundled binaries do not match icloudpd $ICLOUDPD_VERSION; downloading all of them again."
 fi
 
 echo "=== icloudpd Update: $CURRENT_VERSION -> $ICLOUDPD_VERSION ==="
@@ -33,8 +88,6 @@ echo ""
 WORK_DIR=$(mktemp -d)
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-BASE_URL="https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases/download/v${ICLOUDPD_VERSION}"
-
 download_icloudpd() {
     local upstream_name="$1"
     local binary_name="$2"
@@ -44,32 +97,6 @@ download_icloudpd() {
     chmod +x "$BIN_DIR/$binary_name"
     echo "  -> $binary_name"
 }
-
-asset_status() {
-    curl -sIL -o /dev/null -w '%{http_code}' "${BASE_URL}/icloudpd-${ICLOUDPD_VERSION}-$1" || true
-}
-
-# Check every asset before downloading any, so that a missing one does not leave
-# the bundled binaries at mixed versions.
-for asset in linux-amd64 linux-arm64 macos-amd64 windows-amd64.exe; do
-    status=$(asset_status "$asset")
-    if [ "$status" != "200" ]; then
-        echo "Error: icloudpd $ICLOUDPD_VERSION $asset is not available (HTTP $status). No binaries were changed." >&2
-        exit 1
-    fi
-done
-
-# Older releases have no macOS arm64 binary. Use the amd64 one in its place, which
-# runs via Rosetta 2, so that an arm64 binary from another version is not left behind.
-MACOS_ARM64_ASSET="macos-arm64"
-status=$(asset_status "macos-arm64")
-if [ "$status" = "404" ]; then
-    echo "icloudpd $ICLOUDPD_VERSION has no macOS arm64 binary; using the amd64 one (runs via Rosetta 2)."
-    MACOS_ARM64_ASSET="macos-amd64"
-elif [ "$status" != "200" ]; then
-    echo "Error: could not check for the macOS arm64 binary (HTTP $status). No binaries were changed." >&2
-    exit 1
-fi
 
 # Upstream uses "macos" not "darwin"
 download_icloudpd "linux-amd64"     "icloudpd-linux-amd64"
