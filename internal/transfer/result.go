@@ -16,6 +16,12 @@ type FileError struct {
 	Reason string
 }
 
+// FileSkip records why a file was skipped, for the report.
+type FileSkip struct {
+	File   string
+	Reason string
+}
+
 // ValidationWarning describes a post-transfer validation issue.
 type ValidationWarning struct {
 	File    string // empty for non-file-specific warnings
@@ -38,8 +44,9 @@ type Result struct {
 	ScanLabel string // when set, PrintSummary uses this label instead of "succeeded" (e.g., "files in directory")
 	Limited   bool   // true when transfer was stopped by --limit; suppresses expected-vs-actual warning
 
-	Errors []FileError
-	Warnings []ValidationWarning
+	Errors       []FileError
+	SkippedFiles []FileSkip // skipped files with a known reason; Skipped counts all of them
+	Warnings     []ValidationWarning
 
 	StartTime time.Time
 	EndTime   time.Time
@@ -70,6 +77,12 @@ func (r *Result) RecordError(filename, reason string) {
 // RecordSkip adds to the skipped count (already-transferred files).
 func (r *Result) RecordSkip(count int) {
 	r.Skipped += count
+}
+
+// RecordSkippedFile counts one skipped file and lists it in the report.
+func (r *Result) RecordSkippedFile(filename, reason string) {
+	r.Skipped++
+	r.SkippedFiles = append(r.SkippedFiles, FileSkip{File: filename, Reason: reason})
 }
 
 // Finish records the end time.
@@ -195,6 +208,19 @@ func HandleResult(result *Result, log *logging.Logger, reportDir string) {
 	}
 }
 
+// HandleStopped is HandleResult for a transfer that err stopped early. The error is
+// added as a warning so that the partial counts do not look like a finished transfer.
+// It does nothing if no file was processed.
+func HandleStopped(result *Result, log *logging.Logger, reportDir string, err error) {
+	if result == nil || result.Succeeded+result.Skipped+result.Failed+result.Restoring == 0 {
+		return
+	}
+	result.Warnings = append(result.Warnings, ValidationWarning{
+		Message: fmt.Sprintf("transfer stopped early: %v", err),
+	})
+	HandleResult(result, log, reportDir)
+}
+
 // WriteReport writes a detailed report file and returns its path.
 func (r *Result) WriteReport(dir string) (string, error) {
 	filename := fmt.Sprintf("photo-copy-report-%s-%s-%s.txt",
@@ -232,6 +258,14 @@ func (r *Result) WriteReport(dir string) (string, error) {
 		}
 	}
 	fmt.Fprintln(&b)
+
+	if len(r.SkippedFiles) > 0 {
+		fmt.Fprintf(&b, "--- skipped files ---\n")
+		for _, s := range r.SkippedFiles {
+			fmt.Fprintf(&b, "%s: %s\n", s.File, s.Reason)
+		}
+		fmt.Fprintln(&b)
+	}
 
 	fmt.Fprintf(&b, "--- validation ---\n")
 	if len(r.Warnings) == 0 {

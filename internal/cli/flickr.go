@@ -83,6 +83,7 @@ func runFlickrUpload(cmd *cobra.Command, opts *rootOpts, inputDir string) error 
 	}
 	result, err := client.Upload(cmd.Context(), inputDir, opts.limit, opts.parsedDateRange)
 	if err != nil {
+		transfer.HandleStopped(result, log, inputDir, err)
 		return err
 	}
 	transfer.HandleResult(result, log, inputDir)

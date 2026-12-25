@@ -75,16 +75,17 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		}
 		tracker.files = files[i:end]
 		tracker.group = nil
+		tracker.match = ""
 
 		args := buildUploadArgs(tracker.files)
 		c.log.Debug("running: %s %s", osxphotosPath, strings.Join(args, " "))
 		if err := runTool(ctx, osxphotosPath, args, tracker.handleLine); err != nil {
-			result.Finish()
+			tracker.finish()
 			return result, fmt.Errorf("osxphotos failed: %w", err)
 		}
 	}
 
-	result.Finish()
+	tracker.finish()
 	return result, nil
 }
 
@@ -94,7 +95,8 @@ const uploadBatchSize = 500
 
 func buildUploadArgs(files []string) []string {
 	// --verbose makes osxphotos report each file. --skip-dups is needed because it
-	// otherwise imports files that are already in the library again.
+	// otherwise imports files that are already in the library again. It matches on
+	// contents first, but then also on just the filename and size.
 	args := []string{"import", "--verbose", "--no-progress", "--skip-dups", "--"}
 	return append(args, files...)
 }
@@ -138,6 +140,7 @@ func collectFiles(inputDir string, limit int, dateRange *daterange.DateRange) ([
 var (
 	importStartRe = regexp.MustCompile(`^\W*Importing (.+) \(\d+/\d+\)$`)
 	importedRe    = regexp.MustCompile(`^\W*Imported (.+) with UUID \S+$`)
+	matchRe       = regexp.MustCompile(`^\W*File .+ appears to be a duplicate of photos in the library: (.+)$`)
 	duplicateRe   = regexp.MustCompile(`^\W*Skipping duplicate (.+)$`)
 	importErrorRe = regexp.MustCompile(`^\W*Error importing file (.+)$`)
 )
@@ -153,11 +156,14 @@ type importTracker struct {
 	estimator *transfer.Estimator
 	files     []string // files passed to the current osxphotos run
 	group     []string // names of the files being imported
+	match     string   // library items that the current file is a duplicate of
+	unchecked int      // files skipped without being compared with the library
 }
 
 func (t *importTracker) handleLine(line string) {
 	if m := importStartRe.FindStringSubmatch(line); m != nil {
 		t.group = groupNames(m[1], t.files)
+		t.match = ""
 		t.log.Debug("osxphotos: %s", line)
 		return
 	}
@@ -168,11 +174,13 @@ func (t *importTracker) handleLine(line string) {
 		}
 		return
 	}
+	if m := matchRe.FindStringSubmatch(line); m != nil {
+		t.match = m[1]
+		t.log.Debug("osxphotos: %s", line)
+		return
+	}
 	if m := duplicateRe.FindStringSubmatch(line); m != nil {
-		for _, name := range t.takeGroup(m[1]) {
-			t.result.RecordSkip(1)
-			t.logProgress("already in Photos, skipped", name)
-		}
+		t.recordDuplicate(t.takeGroup(m[1]))
 		return
 	}
 	if m := importErrorRe.FindStringSubmatch(line); m != nil {
@@ -183,6 +191,38 @@ func (t *importTracker) handleLine(line string) {
 		return
 	}
 	t.log.Debug("osxphotos: %s", line)
+}
+
+// recordDuplicate records a group that osxphotos skipped. osxphotos compares only
+// the first file with the library, so the others may not be in it.
+func (t *importTracker) recordDuplicate(group []string) {
+	first := group[0]
+	reason := "matches an item in the Photos library"
+	if t.match != "" {
+		reason = "matches " + t.match
+	}
+	t.match = ""
+	t.result.RecordSkippedFile(first, reason)
+	t.logProgress("already in Photos, skipped", fmt.Sprintf("%s (%s)", first, reason))
+
+	for _, name := range group[1:] {
+		t.unchecked++
+		t.result.RecordSkippedFile(name, "not checked, skipped along with "+first)
+		t.logProgress("not checked, skipped", fmt.Sprintf("%s (along with %s)", name, first))
+	}
+}
+
+// finish ends the transfer. Unchecked files share one warning because importing a
+// folder of live photos again would otherwise give one for every photo.
+func (t *importTracker) finish() {
+	if t.unchecked > 0 {
+		t.result.Warnings = append(t.result.Warnings, transfer.ValidationWarning{
+			Message: fmt.Sprintf("files skipped without being checked: %d. osxphotos compares only the first file "+
+				"of a live photo or RAW+JPEG pair with the library, so these may be missing from Photos. "+
+				"The report lists them as \"not checked\".", t.unchecked),
+		})
+	}
+	t.result.Finish()
 }
 
 func (t *importTracker) logProgress(action, name string) {

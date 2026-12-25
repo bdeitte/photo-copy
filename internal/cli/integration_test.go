@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -92,6 +93,23 @@ func executeCmdCapture(t *testing.T, args ...string) (error, string) {
 	_ = r.Close()
 
 	return cmdErr, buf.String()
+}
+
+// readReport returns the contents of the only transfer report in dir.
+func readReport(t *testing.T, dir string) string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "photo-copy-report-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 1 {
+		t.Fatalf("found %d reports in %s, want 1", len(paths), dir)
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
 
 // readLines reads a file and returns non-empty lines.

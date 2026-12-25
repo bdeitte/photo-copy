@@ -34,6 +34,9 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, date
 	if errors.Is(err, context.Canceled) {
 		return result, err
 	}
+	if err != nil && tracker.listing {
+		return result, fmt.Errorf("icloudpd failed: %w", err)
+	}
 	if err != nil {
 		return result, fmt.Errorf("icloudpd failed: %w (if authentication expired, run 'photo-copy config icloud' to re-authenticate)", err)
 	}
@@ -71,6 +74,8 @@ var (
 	// icloudpdLogRe splits a log line into its level and message.
 	icloudpdLogRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ([A-Z]+)\s+(.*)$`)
 
+	// listingRe matches the first line icloudpd logs once it has signed in.
+	listingRe        = regexp.MustCompile(`^Looking up all `)
 	downloadStartRe  = regexp.MustCompile(`^Downloading (.+)\.\.\.$`)
 	downloadedRe     = regexp.MustCompile(`^Downloaded (.+)$`)
 	alreadyExistsRe  = regexp.MustCompile(`^(.+) already exists$`)
@@ -87,6 +92,7 @@ type downloadTracker struct {
 	result    *transfer.Result
 	pending   string // file being downloaded; empty if none
 	lastError string // last error logged for the pending file
+	listing   bool   // whether icloudpd got past signing in
 }
 
 func (d *downloadTracker) handleLine(line string) {
@@ -123,6 +129,10 @@ func (d *downloadTracker) handleLine(line string) {
 
 func (d *downloadTracker) handleDebug(message string) {
 	d.log.Debug("icloudpd: %s", message)
+	if listingRe.MatchString(message) {
+		d.listing = true
+		return
+	}
 	if m := downloadStartRe.FindStringSubmatch(message); m != nil {
 		d.finishPending()
 		d.pending = m[1]

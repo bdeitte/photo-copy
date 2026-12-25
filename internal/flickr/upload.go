@@ -121,7 +121,10 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 			if consecutiveFailures >= maxConsecutiveFailures {
 				c.log.Error("aborting: %d consecutive upload failures", consecutiveFailures)
 				result.Finish()
-				return result, fmt.Errorf("aborted after %d consecutive upload failures", consecutiveFailures)
+				// Uploads have no resume log, so say where to continue from.
+				firstFailed := files[i+1-consecutiveFailures]
+				return result, fmt.Errorf("aborted after %d consecutive upload failures starting at %s; the remaining %d files were not tried",
+					consecutiveFailures, firstFailed, remaining)
 			}
 			continue
 		}

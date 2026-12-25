@@ -229,16 +229,16 @@ All transfers are resumable — re-running the same command picks up where it le
 - **Google Photos uploads** — An upload log tracks completed uploads. Files in subdirectories are tracked by relative path.
 - **S3** — Handled by rclone, which compares source and destination and only transfers changed or missing files.
 - **iCloud downloads** — Handled by icloudpd, which skips files already in the output directory. Files are saved in year/month/day folders.
-- **iCloud uploads** — Each run checks all files again. osxphotos skips files that are already in the Photos library (`--skip-dups`, exact matches only).
+- **iCloud uploads** — Each run checks all files again. osxphotos skips files that are already in the Photos library (`--skip-dups`). A file counts as already there if its contents match a library item, or if its name and size both match one, so a different photo with the same name and size is skipped too. For Live Photos and RAW+JPEG pairs, osxphotos checks only the first file and skips the whole pair if it matches. The report lists each skipped file with the item it matched, and marks files that were not checked. To add a missing file, import it in Photos.app.
 
 Failed files are not marked as completed, so re-running retries them automatically.
 
-**Duplicates in resumable transfers:** Resumable transfers skip files completed in the current run. Flickr and Google Photos uploads do not check whether a file already exists in the service — re-uploading the same files creates duplicates. S3 avoids this via rclone's file comparison. iCloud uploads skip exact duplicates of files already in the Photos library. Google Takeout import renames on filename collision (e.g., `photo_1.jpg`).
+**Duplicates in resumable transfers:** Resumable transfers skip files completed in the current run. Flickr and Google Photos uploads do not check whether a file already exists in the service — re-uploading the same files creates duplicates. S3 avoids this via rclone's file comparison. iCloud uploads skip files that match an item in the Photos library by contents, or by name and size. Google Takeout import renames on filename collision (e.g., `photo_1.jpg`).
 
 ### Rate limiting and retry
 
 - **Flickr** — Requests throttled to stay under 3,600/hour. The interval adapts: doubles on HTTP 429, gradually decreases on success. 429 responses retry indefinitely with exponential backoff capped at 5 minutes. 5xx errors retry up to 7 times. Both honor `Retry-After` headers.
-- **Flickr uploads** — Continue past individual failures. 10 consecutive failures abort the transfer.
+- **Flickr uploads** — Continue past individual failures. 10 consecutive failures, such as after reaching the upload limit, abort the transfer. The error names the first of these files, so you can continue from there.
 - **Google Photos** — 10,000 uploads/day limit. Transfers are capped at 10,000 with a log message — re-run the next day.
 
 ### Filtering options
@@ -272,7 +272,7 @@ All upload commands recursively scan subdirectories. S3 preserves the subdirecto
 
 ### Transfer summary and validation
 
-Every transfer prints a summary and writes a report file: file counts (succeeded, skipped, failed), total size, elapsed time, and any errors.
+Every transfer prints a summary and writes a report file: file counts (succeeded, skipped, failed), total size, elapsed time, and any errors. Flickr uploads and iCloud transfers that stop early also report the files processed so far, with the reason they stopped.
 
 Validation checks after transfer:
 - **Count verification** — Expected vs actual file counts.

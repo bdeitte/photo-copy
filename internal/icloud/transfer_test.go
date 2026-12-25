@@ -143,6 +143,36 @@ func TestDownload_FailureIncludesToolMessage(t *testing.T) {
 	}
 }
 
+func TestDownload_SuggestsSigningInOnlyBeforeListing(t *testing.T) {
+	tests := []struct {
+		name       string
+		transcript string
+		wantHint   bool
+	}{
+		{"sign-in failed", `
+2026-12-23 10:00:00 DEBUG    Authenticating...
+2026-12-23 10:00:01 INFO     Failed to verify two-factor authentication code
+`, true},
+		{"listing ended early", `
+2026-12-23 10:00:00 DEBUG    Authenticating...
+2026-12-23 10:00:01 DEBUG    Looking up all photos and videos...
+2026-12-23 10:00:02 ERROR    iCloud listed only 1 of 2 items in the library; the listing ended early, so not everything was downloaded. Run icloudpd again to download the rest
+`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			installFakeTool(t, "PHOTO_COPY_ICLOUDPD_PATH", heredoc(tt.transcript)+"\nexit 1")
+			_, err := newTestClient().Download(context.Background(), t.TempDir(), 0, nil)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := strings.Contains(err.Error(), "photo-copy config icloud"); got != tt.wantHint {
+				t.Errorf("sign-in hint shown = %v, want %v: %v", got, tt.wantHint, err)
+			}
+		})
+	}
+}
+
 // uploadDir creates a directory holding the named files.
 func uploadDir(t *testing.T, names ...string) string {
 	t.Helper()

@@ -1510,35 +1510,41 @@ func TestFlickrDownload_FatalError_NoSummary(t *testing.T) {
 	}
 }
 
-func TestFlickrUpload_FatalError_NoSummary(t *testing.T) {
+// Flickr uploads have no resume log, so the report is the only record of which
+// files got through before the upload quota ran out.
+func TestFlickrUpload_AbortReportsPartialResult(t *testing.T) {
 	inputDir := t.TempDir()
 	configDir := t.TempDir()
 	setupFlickrConfig(t, configDir)
-
-	// Create enough files to trigger the consecutive failure abort (10)
-	for i := 0; i < 11; i++ {
+	for i := range 14 {
 		_ = os.WriteFile(filepath.Join(inputDir, fmt.Sprintf("photo%02d.jpg", i)), testImageData, 0644)
 	}
 
-	// Upload endpoint always returns 500
+	ok := mockserver.RespondBytes(200, []byte(`<rsp stat="ok"><photoid>1</photoid></rsp>`))
+	quota := mockserver.RespondBytes(200, []byte(`<rsp stat="fail"><err code="6" msg="User exceeded upload limit" /></rsp>`))
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(500)).
+		OnUpload(mockserver.RespondSequence(ok, ok, quota)).
 		Start()
 
 	setTestEnv(t, configDir)
-	t.Setenv("PHOTO_COPY_FLICKR_API_URL", mock.APIURL)
 	t.Setenv("PHOTO_COPY_FLICKR_UPLOAD_URL", mock.UploadURL)
 
-	err := executeCmd(t, "flickr", "upload", inputDir)
-	if err == nil {
-		t.Fatal("expected error from consecutive upload failures")
+	err, stderr := executeCmdCapture(t, "flickr", "upload", inputDir)
+	if err == nil || !strings.Contains(err.Error(), "starting at photo02.jpg; the remaining 2 files were not tried") {
+		t.Fatalf("error = %v, want an abort that names the first failed file", err)
 	}
-
-	// Verify no report file was written (HandleResult was skipped)
-	entries, _ := os.ReadDir(inputDir)
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "photo-copy-report-") {
-			t.Errorf("report file %s should not exist on fatal error", e.Name())
+	if !strings.Contains(stderr, "files: 2 succeeded, 10 failed") {
+		t.Errorf("summary should count the files processed before the abort, got:\n%s", stderr)
+	}
+	report := readReport(t, inputDir)
+	for _, want := range []string{
+		"succeeded: 2\n",
+		"failed:    10\n",
+		"photo02.jpg: Flickr rejected the upload: User exceeded upload limit (code 6)",
+		"transfer stopped early: aborted after 10 consecutive upload failures",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("report should contain %q, got:\n%s", want, report)
 		}
 	}
 }
