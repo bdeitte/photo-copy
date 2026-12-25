@@ -209,7 +209,8 @@ echo 'Error importing file IMG_1.heic'
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertContainsAll(t, stderr, "not checked, skipped 2023/IMG_1.mov (along with 2023/IMG_1.heic)")
+	assertContainsAll(t, stderr, "not checked, skipped 2023/IMG_1.mov (along with 2023/IMG_1.heic)",
+		"ERROR: osxphotos could not import 2024/IMG_1.heic\n")
 	assertContainsAll(t, readReport(t, inputDir),
 		"\n2023/IMG_1.heic: matches IMG_1.heic (2222) added 2024-01-01\n",
 		"\n2023/IMG_1.mov: not checked, skipped along with 2023/IMG_1.heic\n",

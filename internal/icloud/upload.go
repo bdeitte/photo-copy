@@ -185,8 +185,9 @@ func (t *importTracker) handleLine(line string) {
 		return
 	}
 	if m := importErrorRe.FindStringSubmatch(line); m != nil {
-		t.log.Error("osxphotos: %s", line)
+		t.log.Debug("osxphotos: %s", line)
 		for _, name := range t.takeGroup(m[1]) {
+			t.log.Error("osxphotos could not import %s", name)
 			t.result.RecordError(name, "osxphotos could not import this file")
 		}
 		return
