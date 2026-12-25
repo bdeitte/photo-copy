@@ -79,7 +79,8 @@ func (m mediaSize) defaultExt() string {
 
 // ReducedLogPrefix marks transfer log entries for files that Flickr did not
 // provide the original of. The rest of the line is the name of the saved file.
-// Later runs check these again and replace the file if the original is available.
+// Later runs check these again and replace the file if the original is available,
+// or if the file is a still image of a video and any video is available.
 const ReducedLogPrefix = "reduced "
 
 // Download fetches all photos from the authenticated user's Flickr account.
@@ -166,6 +167,12 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 			}
 
 			reducedFile, isReduced := reduced[photo.ID]
+			if isReduced {
+				if _, err := os.Stat(filepath.Join(outputDir, reducedFile)); os.IsNotExist(err) {
+					c.log.Info("reduced copy %s is missing, downloading %s again", reducedFile, photo.ID)
+					isReduced = false
+				}
+			}
 			keepReduced := func() {
 				result.RecordSkip(1)
 				reducedCount++
@@ -187,8 +194,12 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 				continue
 			}
 			if isReduced {
-				// Only the original is worth replacing the saved copy with.
-				sizes = slices.DeleteFunc(sizes, func(m mediaSize) bool { return !m.Original })
+				// Only the original is worth replacing the saved copy with, unless
+				// the copy is a still image of a video. Then any video is better.
+				haveStill := isImageFile(reducedFile)
+				sizes = slices.DeleteFunc(sizes, func(m mediaSize) bool {
+					return !m.Original && (!haveStill || !m.Video)
+				})
 				if len(sizes) == 0 {
 					keepReduced()
 					continue
@@ -438,6 +449,16 @@ func (c *Client) availableSizes(ctx context.Context, photoID string) ([]mediaSiz
 		sizes[i].Original = size.Label == "Video Original" || (size.Label == "Original" && !hasVideo)
 	}
 	return sizes, nil
+}
+
+// isImageFile reports whether filename has the extension of an image format that
+// Flickr serves.
+func isImageFile(filename string) bool {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".jpg", ".jpeg", ".png", ".gif":
+		return true
+	}
+	return false
 }
 
 // isNotFound reports whether err is an HTTP 404 response.

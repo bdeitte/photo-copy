@@ -225,7 +225,7 @@ Download and upload:
 
 All transfers are resumable — re-running the same command picks up where it left off:
 
-- **Flickr downloads** — A `transfer.log` in the output directory tracks downloaded files. Already-downloaded files are skipped. If Flickr does not provide the original, the largest available size is saved, marked `reduced` in the log and reported in the summary. Later runs check these files again and replace them if the original becomes available.
+- **Flickr downloads** — A `transfer.log` in the output directory tracks downloaded files. Already-downloaded files are skipped. If Flickr does not provide the original, the largest available size is saved, marked `reduced` in the log and reported in the summary. Later runs check these files again and replace them if the original becomes available. A still image saved in place of a video is also replaced if any version of the video becomes available, and a reduced file that is missing from the directory is downloaded again.
 - **Google Photos uploads** — An upload log tracks completed uploads. Files in subdirectories are tracked by relative path.
 - **S3** — Handled by rclone, which compares source and destination and only transfers changed or missing files.
 - **iCloud downloads** — Handled by icloudpd, which skips files already in the output directory. Files are saved in year/month/day folders.

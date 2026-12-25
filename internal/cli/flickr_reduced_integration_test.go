@@ -222,3 +222,67 @@ func TestFlickrDownload_VideoWithoutOriginalIsReduced(t *testing.T) {
 		t.Errorf("should warn that the original video was not saved, got report:\n%s", report)
 	}
 }
+
+// If no video could be downloaded, a still image is kept, but any video is better.
+func TestFlickrDownload_StillImageIsReplacedByReducedVideo(t *testing.T) {
+	f := newFlickrSizesFixture(t)
+	f.sizes = []map[string]any{
+		{"label": "Large", "width": 1024, "height": 576, "media": "photo", "path": "still.jpg"},
+		{"label": "Site MP4", "width": 640, "height": 360, "media": "video", "path": "site"},
+		{"label": "HD MP4", "width": 1280, "height": 720, "media": "video", "path": "hd"},
+	}
+	missing := map[string]bool{"site": true, "hd": true}
+	f.download = func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/download/")
+		if missing[name] {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(name))
+	}
+
+	f.run(t)
+	f.wantOnlyFile(t, "1_aaa.jpg", "still.jpg")
+
+	// While the videos are still missing, the still image is kept.
+	report := f.run(t)
+	f.wantOnlyFile(t, "1_aaa.jpg", "still.jpg")
+	if !slices.Equal(f.downloaded, []string{"hd", "site"}) {
+		t.Errorf("downloaded %v, want an attempt at each video only", f.downloaded)
+	}
+	if !strings.Contains(report, reducedWarning) {
+		t.Errorf("should still warn about the reduced copy, got report:\n%s", report)
+	}
+
+	missing["hd"] = false
+	report = f.run(t)
+	f.wantOnlyFile(t, "1_aaa.mp4", "hd")
+	if !strings.Contains(report, reducedWarning) {
+		t.Errorf("should warn that the original video was not saved, got report:\n%s", report)
+	}
+
+	// The reduced video is now only replaced by the original.
+	f.run(t)
+	f.wantOnlyFile(t, "1_aaa.mp4", "hd")
+	if len(f.downloaded) != 0 {
+		t.Errorf("downloaded %v again, want nothing", f.downloaded)
+	}
+}
+
+func TestFlickrDownload_MissingReducedCopyIsDownloadedAgain(t *testing.T) {
+	f := newFlickrSizesFixture(t)
+	f.sizes = []map[string]any{
+		{"label": "Large", "width": 1024, "height": 768, "media": "photo", "path": "large.jpg"},
+	}
+	f.run(t)
+	if err := os.Remove(filepath.Join(f.outputDir, "1_aaa.jpg")); err != nil {
+		t.Fatal(err)
+	}
+
+	report := f.run(t)
+
+	f.wantOnlyFile(t, "1_aaa.jpg", "large.jpg")
+	if !strings.Contains(report, reducedWarning) {
+		t.Errorf("should warn about the reduced size, got report:\n%s", report)
+	}
+}
