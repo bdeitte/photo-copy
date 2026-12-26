@@ -302,7 +302,7 @@ shift
 line=""
 for f in "$@"; do line="$line ${f##*/}"; done
 echo $line >> '%s'`, runs))
-	dir := uploadDir(t, "a.jpg", "b.HEIC", "b.MOV", "c.jpg", "c.png", "c.webp")
+	dir := uploadDir(t, "a.HEIC", "a.MOV", "b.jpg", "c.HEIC", "c.MOV", "d.jpg")
 	client := newTestClient()
 	client.batchSize = 2
 
@@ -313,9 +313,23 @@ echo $line >> '%s'`, runs))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Three files with one name do not fit in a batch, so those are split.
-	if want := "a.jpg\nb.HEIC b.MOV\nc.jpg c.png\nc.webp\n"; string(data) != want {
+	if want := "a.HEIC a.MOV\nb.jpg c.HEIC c.MOV\nd.jpg\n"; string(data) != want {
 		t.Errorf("batches:\n%swant:\n%s", data, want)
+	}
+
+	// A limit must not cut a live photo in two either.
+	if err := os.Remove(runs); err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Upload(context.Background(), dir, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err = os.ReadFile(runs); err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "a.HEIC a.MOV\n" || !result.Limited {
+		t.Errorf("with a limit of 1: uploaded %q, limited = %v", data, result.Limited)
 	}
 }
 

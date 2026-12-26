@@ -26,7 +26,9 @@ func writeEmpty(t *testing.T, dir string, names ...string) {
 func TestScan_ReportsWhatItLeavesOut(t *testing.T) {
 	dir := t.TempDir()
 	writeEmpty(t, dir, "a.jpg", filepath.Join("sub", "b.CR2"), "edits.AAE", "notes.xmp", "more.xmp",
-		"._a.jpg", ".DS_Store", ".photo-copy-upload.log", "transfer.log", "photo-copy-report-x.txt")
+		"._a.jpg", ".DS_Store", ".photo-copy-upload.log", "transfer.log", "photo-copy-report-x.txt",
+		// These only look like files of this program.
+		"photo-copy-report-vacation.jpg", ".photo-copy-b.jpg")
 	other := t.TempDir()
 	writeEmpty(t, other, "c.jpg")
 	if err := os.Symlink(other, filepath.Join(dir, "linked")); err != nil {
@@ -37,7 +39,7 @@ func TestScan_ReportsWhatItLeavesOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"a.jpg", filepath.Join("sub", "b.CR2")}; !slices.Equal(found.Files, want) {
+	if want := []string{".photo-copy-b.jpg", "a.jpg", "photo-copy-report-vacation.jpg", filepath.Join("sub", "b.CR2")}; !slices.Equal(found.Files, want) {
 		t.Errorf("Files = %q, want %q", found.Files, want)
 	}
 	warnings := strings.Join(found.Warnings(), "\n")

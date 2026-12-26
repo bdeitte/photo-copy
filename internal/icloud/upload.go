@@ -99,20 +99,17 @@ func buildUploadArgs(files []string) []string {
 	return append(args, files...)
 }
 
-// splitPoint returns how many files to take from the start of files, at most limit.
-// It keeps files that differ only in their extension together, because osxphotos
-// makes one live photo out of an image and a video only if it gets both at once.
+// splitPoint returns how many files to take from the start of files. That is limit,
+// or slightly more to keep files that differ only in their extension together.
+// osxphotos makes one live photo out of an image and a video only if it gets both at
+// once.
 func splitPoint(files []string, limit int) int {
-	if len(files) <= limit {
-		return len(files)
-	}
 	stem := func(path string) string { return strings.TrimSuffix(path, filepath.Ext(path)) }
-	for n := limit; n > 0; n-- {
-		if stem(files[n-1]) != stem(files[n]) {
-			return n
-		}
+	n := min(limit, len(files))
+	for n < len(files) && stem(files[n-1]) == stem(files[n]) {
+		n++
 	}
-	return limit
+	return n
 }
 
 // collectFiles returns the paths of the media files in inputDir, after applying the
@@ -137,8 +134,9 @@ func collectFiles(ctx context.Context, inputDir string, limit int, dateRange *da
 		files = append(files, path)
 	}
 	if limit > 0 && len(files) > limit {
-		files = files[:splitPoint(files, limit)]
-		limited = true
+		n := splitPoint(files, limit)
+		limited = n < len(files)
+		files = files[:n]
 	}
 	return files, limited, found.Warnings(), nil
 }

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/briandeitte/photo-copy/internal/transfer"
 )
 
 // Found is the result of scanning a directory for files to upload.
@@ -80,9 +82,11 @@ func Scan(ctx context.Context, dir string, accept func(name string) bool) (*Foun
 // logs and reports of this program, .DS_Store, and the "._photo.jpg" files that
 // macOS adds on some drives, which are not photos despite their extension.
 func isOwnOrSystemFile(name string) bool {
-	return name == ".DS_Store" || name == "Thumbs.db" || name == "transfer.log" ||
-		strings.HasPrefix(name, "._") || strings.HasPrefix(name, ".photo-copy-") ||
-		strings.HasPrefix(name, "photo-copy-report-")
+	switch name {
+	case ".DS_Store", "Thumbs.db", "transfer.log", ".photo-copy-upload.log", ".photo-copy-import.log":
+		return true
+	}
+	return strings.HasPrefix(name, "._") || transfer.IsReport(name)
 }
 
 // Warnings describes what was left out, for the transfer summary.
