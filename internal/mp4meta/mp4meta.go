@@ -177,6 +177,11 @@ func SetXMPMetadata(filePath string, meta xmp.Metadata) error {
 		return fmt.Errorf("%s ends with a %q box of unknown size, so nothing can be added after it", filePath, last.boxType)
 	}
 
+	// A damaged movie header does not get metadata either.
+	if _, err := timePatches(in, 0, size, "", 0); err != nil {
+		return fmt.Errorf("%s was left unchanged: %w", filePath, err)
+	}
+
 	packet := xmp.BuildDublinCorePacket(meta)
 	merged := false
 	var patches []patch

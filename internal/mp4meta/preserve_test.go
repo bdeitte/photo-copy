@@ -128,7 +128,7 @@ func TestSetCreationTime_ChangesOnlyTimestamps(t *testing.T) {
 	}
 }
 
-func TestSetCreationTime_BytesAfterLastBoxInMoov(t *testing.T) {
+func TestSet_BytesAfterLastBoxInMoov(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "video.mov")
 	writeMinimalMP4(t, path, 0)
 	video := readFile(t, path)
@@ -150,15 +150,20 @@ func TestSetCreationTime_BytesAfterLastBoxInMoov(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			before := bytes.Join([][]byte{video[:moovEnd], tt.extra, video[moovEnd:]}, nil)
 			binary.BigEndian.PutUint32(before[moov:], uint32(moovEnd-moov+len(tt.extra)))
-			if err := os.WriteFile(path, before, 0644); err != nil {
-				t.Fatal(err)
-			}
-			err := SetCreationTime(path, time.Date(2020, 6, 15, 14, 30, 0, 0, time.UTC))
-			if (err == nil) != tt.valid {
-				t.Errorf("error = %v, want success = %v", err, tt.valid)
-			}
-			if changed := !bytes.Equal(readFile(t, path), before); changed != tt.valid {
-				t.Errorf("file changed = %v, want %v", changed, tt.valid)
+			for name, set := range map[string]func() error{
+				"SetCreationTime": func() error { return SetCreationTime(path, time.Date(2020, 6, 15, 14, 30, 0, 0, time.UTC)) },
+				"SetXMPMetadata":  func() error { return SetXMPMetadata(path, xmp.Metadata{Title: "T"}) },
+			} {
+				if err := os.WriteFile(path, before, 0644); err != nil {
+					t.Fatal(err)
+				}
+				err := set()
+				if (err == nil) != tt.valid {
+					t.Errorf("%s: error = %v, want success = %v", name, err, tt.valid)
+				}
+				if changed := !bytes.Equal(readFile(t, path), before); changed != tt.valid {
+					t.Errorf("%s: file changed = %v, want %v", name, changed, tt.valid)
+				}
 			}
 		})
 	}

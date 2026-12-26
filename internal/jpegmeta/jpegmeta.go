@@ -27,6 +27,13 @@ type segmentLayout struct {
 // that the header is damaged. There could then be XMP metadata that was not found.
 func findXMPSegment(data []byte) (segmentLayout, error) {
 	insertAt := 2 // after SOI
+	var found *segmentLayout
+	layout := func() segmentLayout {
+		if found != nil {
+			return *found
+		}
+		return segmentLayout{start: insertAt, end: insertAt}
+	}
 	leading := true
 	seenMPF := false
 
@@ -48,8 +55,8 @@ func findXMPSegment(data []byte) (segmentLayout, error) {
 			leading = false
 			continue
 		}
-		if marker == 0xDA || marker == 0xD9 { // image data or end
-			return segmentLayout{start: insertAt, end: insertAt}, nil
+		if marker == 0xD9 { // end of image
+			return layout(), nil
 		}
 		if marker == 0x00 || marker == 0xD8 {
 			return segmentLayout{}, fmt.Errorf("JPEG header has invalid marker %02x at offset %d", marker, pos)
@@ -61,11 +68,14 @@ func findXMPSegment(data []byte) (segmentLayout, error) {
 		if end < pos+4 || end > len(data) {
 			return segmentLayout{}, fmt.Errorf("JPEG segment at offset %d has an invalid length", pos)
 		}
+		if marker == 0xDA { // image data follows this segment
+			return layout(), nil
+		}
 		payload := data[pos+4 : end]
 
 		switch {
-		case marker == 0xE1 && bytes.HasPrefix(payload, []byte(xmpNamespace)):
-			return segmentLayout{start: pos, end: end, packet: string(payload[len(xmpNamespace):]), afterMPF: seenMPF}, nil
+		case found == nil && marker == 0xE1 && bytes.HasPrefix(payload, []byte(xmpNamespace)):
+			found = &segmentLayout{start: pos, end: end, packet: string(payload[len(xmpNamespace):]), afterMPF: seenMPF}
 		case leading && (marker == 0xE0 || (marker == 0xE1 && bytes.HasPrefix(payload, []byte("Exif\x00")))):
 			// Keep EXIF first, since some readers look only at the first APP1.
 			insertAt = end

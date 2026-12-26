@@ -105,6 +105,9 @@ func TestSetMetadata_LeavesFilesItCannotFollowUnchanged(t *testing.T) {
 		"marker cut off":              {soi, jfif, {0xFF, 0xE2, 0x40}},
 		"header cut off":              {soi, jfif},
 		"XMP after a damaged segment": {soi, {0xFF, 0xE0, 0x00, 0x01}, appendXMPSegment(nil, xmpNamespace+panoPacket), imageData},
+		"damaged segment after XMP":   {soi, appendXMPSegment(nil, xmpNamespace+panoPacket), {0xFF, 0xE2, 0x00, 0x01}, imageData},
+		"scan header cut off":         {soi, jfif, {0xFF, 0xDA, 0x00, 0x08, 0x01}},
+		"scan header without length":  {soi, jfif, {0xFF, 0xDA}},
 		"unreadable XMP":              {soi, appendXMPSegment(nil, xmpNamespace+"<x:xmpmeta"), imageData},
 		"XMP after an embedded index": {soi, mpf, appendXMPSegment(nil, xmpNamespace+panoPacket), imageData},
 	}
