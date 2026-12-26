@@ -5,12 +5,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/briandeitte/photo-copy/internal/xmp"
@@ -177,7 +177,7 @@ func SetXMPMetadata(filePath string, meta xmp.Metadata) error {
 		return fmt.Errorf("%s ends with a %q box of unknown size, so nothing can be added after it", filePath, last.boxType)
 	}
 
-	// A damaged movie header does not get metadata either.
+	// Like SetCreationTime, do not change a file with a damaged or missing movie header.
 	if _, err := timePatches(in, 0, size, "", 0); err != nil {
 		return fmt.Errorf("%s was left unchanged: %w", filePath, err)
 	}
@@ -260,14 +260,12 @@ func SetCreationTime(filePath string, t time.Time) error {
 	if err != nil {
 		return fmt.Errorf("processing MP4: %w", err)
 	}
-	if len(patches) == 0 {
-		return errors.New("processing MP4: no movie header found")
-	}
 	return rewriteFile(filePath, in, size, patches, nil)
 }
 
 // timePatches returns the changes that set every timestamp between start and end,
-// which is inside a box of type parent.
+// which is inside a box of type parent. It returns an error if the movie header is
+// damaged or missing.
 func timePatches(r io.ReaderAt, start, end int64, parent string, mp4Time uint64) ([]patch, error) {
 	boxes, err := readBoxes(r, start, end)
 	if parent != "" {
@@ -285,6 +283,10 @@ func timePatches(r io.ReaderAt, start, end int64, parent string, mp4Time uint64)
 	}
 	if err != nil {
 		return nil, err
+	}
+	required := map[string]string{"": "moov", "moov": "mvhd"}[parent]
+	if required != "" && !slices.ContainsFunc(boxes, func(b box) bool { return b.boxType == required }) {
+		return nil, fmt.Errorf("no movie header found: %q box is missing", required)
 	}
 
 	var patches []patch

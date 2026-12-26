@@ -68,10 +68,14 @@ func findXMPSegment(data []byte) (segmentLayout, error) {
 		if end < pos+4 || end > len(data) {
 			return segmentLayout{}, fmt.Errorf("JPEG segment at offset %d has an invalid length", pos)
 		}
+		payload := data[pos+4 : end]
 		if marker == 0xDA { // image data follows this segment
+			// It has a component count from 1 to 4, two bytes for each, and three more.
+			if len(payload) < 6 || payload[0] > 4 || len(payload) != 4+2*int(payload[0]) {
+				return segmentLayout{}, fmt.Errorf("JPEG scan header at offset %d is damaged", pos)
+			}
 			return layout(), nil
 		}
-		payload := data[pos+4 : end]
 
 		switch {
 		case found == nil && marker == 0xE1 && bytes.HasPrefix(payload, []byte(xmpNamespace)):

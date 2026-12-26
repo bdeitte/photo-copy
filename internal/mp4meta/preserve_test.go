@@ -168,3 +168,31 @@ func TestSet_BytesAfterLastBoxInMoov(t *testing.T) {
 		})
 	}
 }
+
+func TestSet_LeavesFilesWithoutMovieHeaderUnchanged(t *testing.T) {
+	ftyp := "\x00\x00\x00\x10ftypisom\x00\x00\x02\x00"
+	mdat := "\x00\x00\x00\x0cmdat1234"
+	tkhd := "\x00\x00\x00\x20tkhd" + strings.Repeat("\x00", 24)
+	path := filepath.Join(t.TempDir(), "video.mp4")
+	for name, content := range map[string]string{
+		"no movie":         ftyp + mdat,
+		"empty movie":      ftyp + mdat + "\x00\x00\x00\x08moov",
+		"only a track":     ftyp + mdat + "\x00\x00\x00\x30moov\x00\x00\x00\x28trak" + tkhd,
+		"movie of padding": ftyp + mdat + "\x00\x00\x00\x10moov" + strings.Repeat("\x00", 8),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := SetCreationTime(path, time.Date(2020, 6, 15, 14, 30, 0, 0, time.UTC)); err == nil {
+				t.Error("SetCreationTime: expected an error")
+			}
+			if err := SetXMPMetadata(path, xmp.Metadata{Title: "T"}); err == nil {
+				t.Error("SetXMPMetadata: expected an error")
+			}
+			if string(readFile(t, path)) != content {
+				t.Error("the file was changed")
+			}
+		})
+	}
+}
