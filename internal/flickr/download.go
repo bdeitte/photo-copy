@@ -269,9 +269,6 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 			filePath := filepath.Join(outputDir, filename)
 
 			if !noMetadata {
-				// Set original dates in MP4 container metadata. This must run
-				// before XMP embedding because gomp4 cannot parse UUID boxes and
-				// would hang if SetXMPMetadata appended one first.
 				if !photoDate.IsZero() {
 					if ext == ".mp4" || ext == ".mov" {
 						if err := mp4meta.SetCreationTime(filePath, photoDate); err != nil {
@@ -281,8 +278,6 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 				}
 
 				// Embed title, description, and tags as XMP metadata.
-				// For MP4/MOV this appends a UUID box at EOF which gomp4 cannot
-				// parse, so it must happen after SetCreationTime.
 				meta := buildPhotoMeta(photo.Title, photo.Description.Content, photo.Tags, photoDate)
 				if !meta.IsEmpty() {
 					switch ext {

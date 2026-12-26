@@ -342,7 +342,6 @@ func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, destPath strin
 
 	ext := strings.ToLower(filepath.Ext(destPath))
 
-	// Set MP4 container creation time before XMP (gomp4 can't parse UUID boxes).
 	if !photoDate.IsZero() && (ext == ".mp4" || ext == ".mov") {
 		if err := mp4meta.SetCreationTime(destPath, photoDate); err != nil {
 			log.Error("setting MP4 metadata for %s: %v", entry.basename, err)
@@ -350,9 +349,11 @@ func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, destPath strin
 	}
 
 	xmpMeta := xmp.Metadata{
-		Title:       meta.Title,
-		Description: meta.Description,
-		CreateDate:  photoDate,
+		Title: meta.Title,
+		// Google Photos has no titles, so Takeout puts the filename there.
+		TitleIsFallback: true,
+		Description:     meta.Description,
+		CreateDate:      photoDate,
 	}
 	if !xmpMeta.IsEmpty() {
 		switch ext {
