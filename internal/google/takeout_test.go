@@ -78,7 +78,7 @@ func TestImportTakeout_TakeoutPrefixExtractsMedia(t *testing.T) {
 	takeoutDir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Takeout/Google Photos/Trip/photo1.jpg":              string(jpegData),
@@ -301,7 +301,7 @@ func TestImportTakeout_RerunSkipsAllFiles(t *testing.T) {
 	outputDir := t.TempDir()
 
 	// Minimal valid JPEG that jpegmeta.SetMetadata can write XMP into.
-	jpegData := string([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9})
+	jpegData := string([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9})
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Google Photos/Trip/photo.jpg":                             jpegData,
@@ -580,7 +580,7 @@ func TestImportTakeout_SupplementalMetadataSidecar(t *testing.T) {
 	takeoutDir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Google Photos/Trip/photo.jpg":                                string(jpegData),
@@ -626,7 +626,7 @@ func TestImportTakeout_MetadataFromJSON(t *testing.T) {
 	outputDir := t.TempDir()
 
 	// Create a minimal valid JPEG with SOI marker so jpegmeta.SetMetadata works
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Google Photos/Trip/photo.jpg":      string(jpegData),
@@ -673,7 +673,7 @@ func TestImportTakeout_MetadataFromCrossZipSidecar(t *testing.T) {
 	outputDir := t.TempDir()
 
 	// Minimal valid JPEG for XMP embedding
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, dir, map[string]string{
 		"Google Photos/Trip/photo.jpg": string(jpegData),
@@ -726,7 +726,7 @@ func TestImportTakeout_CrossZipSidecarWithDuplicatePaths(t *testing.T) {
 	dir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	// Zip 1: has both the media and a sidecar with title "Zip1 Title"
 	createTestZip(t, dir, map[string]string{
@@ -771,7 +771,7 @@ func TestImportTakeout_CrossZipSidecarMediaInLaterZip(t *testing.T) {
 	dir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	// Zip 1: only has a sidecar (different content than zip 2)
 	createTestZip(t, dir, map[string]string{

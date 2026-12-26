@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"time"
 )
@@ -15,9 +14,6 @@ const (
 	dcNamespace  = "http://purl.org/dc/elements/1.1/"
 	xmpNamespace = "http://ns.adobe.com/xap/1.0/"
 )
-
-// createDateAttrRe finds xmp:CreateDate written as an attribute.
-var createDateAttrRe = regexp.MustCompile(`\sxmp:CreateDate\s*=`)
 
 // byteRange is a range of offsets in a packet, with end exclusive.
 type byteRange struct{ start, end int64 }
@@ -121,9 +117,10 @@ func parsePacket(packet string) (*packetInfo, error) {
 					info.about = attr.Value
 					foundAbout = true
 				}
-			}
-			if createDateAttrRe.MatchString(packet[start:end]) {
-				info.hasCreateDate = true
+				// The decoder has resolved the prefix, which can be any name.
+				if attr.Name == (xml.Name{Space: xmpNamespace, Local: "CreateDate"}) {
+					info.hasCreateDate = true
+				}
 			}
 
 		case xml.EndElement:

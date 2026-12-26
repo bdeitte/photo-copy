@@ -105,3 +105,19 @@ func TestMergePacket_RejectsWhatItCannotParse(t *testing.T) {
 		})
 	}
 }
+
+func TestMergePacket_FindsCreateDateWithAnyPrefix(t *testing.T) {
+	for _, packet := range []string{
+		strings.NewReplacer("xmlns:xmp=", "xmlns:adobe=", "xmp:", "adobe:").Replace(existingPacket),
+		strings.NewReplacer(`xmp:CreateDate="2019-01-02T03:04:05"`, "", "<dc:creator>",
+			"<a:CreateDate xmlns:a='http://ns.adobe.com/xap/1.0/'>2019-01-02T03:04:05</a:CreateDate><dc:creator>").Replace(existingPacket),
+	} {
+		merged, err := MergePacket(packet, Metadata{Title: "T", CreateDate: time.Date(2024, 6, 15, 14, 30, 0, 0, time.UTC)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(merged, "CreateDate=")+strings.Count(merged, "</a:CreateDate>") != 1 || strings.Contains(merged, "2024-06-15") {
+			t.Errorf("a second creation date was added:\n%s", merged)
+		}
+	}
+}

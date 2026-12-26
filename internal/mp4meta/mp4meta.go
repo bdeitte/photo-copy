@@ -2,6 +2,7 @@
 package mp4meta
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -264,10 +265,22 @@ func SetCreationTime(filePath string, t time.Time) error {
 // which is inside a box of type parent.
 func timePatches(r io.ReaderAt, start, end int64, parent string, mp4Time uint64) ([]patch, error) {
 	boxes, err := readBoxes(r, start, end)
-	if err != nil && parent == "" {
+	if parent != "" {
+		// QuickTime can end a container with zero bytes, which are not a box.
+		if n := len(boxes); n > 0 && boxes[n-1].toEOF {
+			err = fmt.Errorf("%q box in %q has no size", boxes[n-1].boxType, parent)
+			boxes = boxes[:n-1]
+		}
+		if n := len(boxes); n > 0 {
+			start = boxes[n-1].end
+		}
+		if err != nil && isZero(r, start, end) {
+			err = nil
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	// Inside a container, QuickTime files can have a few bytes after the last box.
 
 	var patches []patch
 	for _, b := range boxes {
@@ -287,6 +300,17 @@ func timePatches(r io.ReaderAt, start, end int64, parent string, mp4Time uint64)
 		}
 	}
 	return patches, nil
+}
+
+// isZero reports whether all bytes between start and end are zero.
+func isZero(r io.ReaderAt, start, end int64) bool {
+	br := bufio.NewReader(io.NewSectionReader(r, start, end-start))
+	for range end - start {
+		if b, err := br.ReadByte(); err != nil || b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // headerTimePatch sets the creation and modification times of a header box. The

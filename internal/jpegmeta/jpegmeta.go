@@ -4,6 +4,7 @@ package jpegmeta
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,14 +23,21 @@ type segmentLayout struct {
 	afterMPF   bool   // whether the existing segment follows a multi-picture index
 }
 
-// findXMPSegment scans the JPEG header segments up to the image data.
-func findXMPSegment(data []byte) segmentLayout {
+// findXMPSegment scans the JPEG header segments up to the image data. An error means
+// that the header is damaged. There could then be XMP metadata that was not found.
+func findXMPSegment(data []byte) (segmentLayout, error) {
 	insertAt := 2 // after SOI
 	leading := true
 	seenMPF := false
 
 	pos := 2
-	for pos+4 <= len(data) && data[pos] == 0xFF {
+	for {
+		if pos+2 > len(data) {
+			return segmentLayout{}, errors.New("JPEG header is cut off")
+		}
+		if data[pos] != 0xFF {
+			return segmentLayout{}, fmt.Errorf("JPEG header has no marker at offset %d", pos)
+		}
 		marker := data[pos+1]
 		if marker == 0xFF { // fill byte
 			pos++
@@ -40,18 +48,24 @@ func findXMPSegment(data []byte) segmentLayout {
 			leading = false
 			continue
 		}
-		if marker == 0x00 || (marker >= 0xD8 && marker <= 0xDA) { // image data or end
-			break
+		if marker == 0xDA || marker == 0xD9 { // image data or end
+			return segmentLayout{start: insertAt, end: insertAt}, nil
+		}
+		if marker == 0x00 || marker == 0xD8 {
+			return segmentLayout{}, fmt.Errorf("JPEG header has invalid marker %02x at offset %d", marker, pos)
+		}
+		if pos+4 > len(data) {
+			return segmentLayout{}, errors.New("JPEG header is cut off")
 		}
 		end := pos + 2 + int(binary.BigEndian.Uint16(data[pos+2:]))
 		if end < pos+4 || end > len(data) {
-			break
+			return segmentLayout{}, fmt.Errorf("JPEG segment at offset %d has an invalid length", pos)
 		}
 		payload := data[pos+4 : end]
 
 		switch {
 		case marker == 0xE1 && bytes.HasPrefix(payload, []byte(xmpNamespace)):
-			return segmentLayout{start: pos, end: end, packet: string(payload[len(xmpNamespace):]), afterMPF: seenMPF}
+			return segmentLayout{start: pos, end: end, packet: string(payload[len(xmpNamespace):]), afterMPF: seenMPF}, nil
 		case leading && (marker == 0xE0 || (marker == 0xE1 && bytes.HasPrefix(payload, []byte("Exif\x00")))):
 			// Keep EXIF first, since some readers look only at the first APP1.
 			insertAt = end
@@ -63,7 +77,6 @@ func findXMPSegment(data []byte) segmentLayout {
 		}
 		pos = end
 	}
-	return segmentLayout{start: insertAt, end: insertAt}
 }
 
 // SetMetadata writes XMP metadata into a JPEG file. Existing XMP metadata is kept
@@ -88,7 +101,10 @@ func SetMetadata(filePath string, meta xmp.Metadata) error {
 		return fmt.Errorf("%s is not a JPEG file (missing SOI marker)", filePath)
 	}
 
-	layout := findXMPSegment(data)
+	layout, err := findXMPSegment(data)
+	if err != nil {
+		return fmt.Errorf("%s was left unchanged: %w", filePath, err)
+	}
 	packet := xmp.BuildDublinCorePacket(meta)
 	if layout.end > layout.start {
 		// The index holds offsets to other images in the file, counted from itself.

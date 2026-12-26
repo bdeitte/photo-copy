@@ -127,3 +127,39 @@ func TestSetCreationTime_ChangesOnlyTimestamps(t *testing.T) {
 		t.Error("bytes other than the timestamps changed")
 	}
 }
+
+func TestSetCreationTime_BytesAfterLastBoxInMoov(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "video.mov")
+	writeMinimalMP4(t, path, 0)
+	video := readFile(t, path)
+	moov := bytes.Index(video, []byte("moov")) - 4
+	moovEnd := moov + int(binary.BigEndian.Uint32(video[moov:]))
+
+	tests := []struct {
+		name  string
+		extra []byte
+		valid bool
+	}{
+		{"short terminator", make([]byte, 4), true},
+		{"long padding", make([]byte, 12), true},
+		{"cut-off header", []byte{0, 0, 0, 9, 't'}, false},
+		{"box larger than its container", []byte("\x00\x00\x10\x00trak"), false},
+		{"box without a size", []byte("\x00\x00\x00\x00trak"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := bytes.Join([][]byte{video[:moovEnd], tt.extra, video[moovEnd:]}, nil)
+			binary.BigEndian.PutUint32(before[moov:], uint32(moovEnd-moov+len(tt.extra)))
+			if err := os.WriteFile(path, before, 0644); err != nil {
+				t.Fatal(err)
+			}
+			err := SetCreationTime(path, time.Date(2020, 6, 15, 14, 30, 0, 0, time.UTC))
+			if (err == nil) != tt.valid {
+				t.Errorf("error = %v, want success = %v", err, tt.valid)
+			}
+			if changed := !bytes.Equal(readFile(t, path), before); changed != tt.valid {
+				t.Errorf("file changed = %v, want %v", changed, tt.valid)
+			}
+		})
+	}
+}

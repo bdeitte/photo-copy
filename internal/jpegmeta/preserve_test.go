@@ -73,13 +73,12 @@ func TestSetMetadata_KeepsExifDateReadable(t *testing.T) {
 }
 
 func TestSetMetadata_OnlyAddsBytes(t *testing.T) {
-	// None of these may crash or lose data, however odd the file is.
+	// These are unusual but valid.
 	tests := map[string][][]byte{
-		"fill bytes":          {soi, {0xFF, 0xFF}, jfif, imageData},
-		"segment length of 0": {soi, {0xFF, 0xE0, 0x00, 0x00}, imageData},
-		"segment cut off":     {soi, jfif, {0xFF, 0xE2, 0x40, 0x00, 1, 2}},
-		"marker cut off":      {soi, jfif, {0xFF, 0xE2, 0x40}},
-		"no segments":         {soi, imageData},
+		"fill bytes":        {soi, {0xFF, 0xFF}, jfif, imageData},
+		"marker, no length": {soi, jfif, {0xFF, 0x01}, imageData},
+		"no segments":       {soi, imageData},
+		"no image data":     {soi, jfif, {0xFF, 0xD9}},
 	}
 	for name, parts := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -101,6 +100,11 @@ func TestSetMetadata_OnlyAddsBytes(t *testing.T) {
 
 func TestSetMetadata_LeavesFilesItCannotFollowUnchanged(t *testing.T) {
 	tests := map[string][][]byte{
+		"segment length of 0":         {soi, {0xFF, 0xE0, 0x00, 0x00}, imageData},
+		"segment cut off":             {soi, jfif, {0xFF, 0xE2, 0x40, 0x00, 1, 2}},
+		"marker cut off":              {soi, jfif, {0xFF, 0xE2, 0x40}},
+		"header cut off":              {soi, jfif},
+		"XMP after a damaged segment": {soi, {0xFF, 0xE0, 0x00, 0x01}, appendXMPSegment(nil, xmpNamespace+panoPacket), imageData},
 		"unreadable XMP":              {soi, appendXMPSegment(nil, xmpNamespace+"<x:xmpmeta"), imageData},
 		"XMP after an embedded index": {soi, mpf, appendXMPSegment(nil, xmpNamespace+panoPacket), imageData},
 	}
