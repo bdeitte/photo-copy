@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,11 +73,19 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 		return result, fmt.Errorf("reading takeout dir: %w", err)
 	}
 
-	var zipFiles []string
+	var zipFiles, tarFiles []string
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".zip") {
+		name := strings.ToLower(e.Name())
+		switch {
+		case e.IsDir():
+		case strings.HasSuffix(name, ".zip"):
 			zipFiles = append(zipFiles, filepath.Join(takeoutDir, e.Name()))
+		case strings.HasSuffix(name, ".tgz"), strings.HasSuffix(name, ".tar.gz"):
+			tarFiles = append(tarFiles, e.Name())
 		}
+	}
+	if len(tarFiles) > 0 {
+		result.AddWarnings(fmt.Sprintf("only zip files are supported, so these were not imported: %s", strings.Join(tarFiles, ", ")))
 	}
 
 	if len(zipFiles) == 0 {
@@ -88,6 +98,17 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 	index, err := scanZips(ctx, zipFiles)
 	if err != nil {
 		return result, fmt.Errorf("scanning takeout zips: %w", err)
+	}
+
+	if missing := missingParts(zipFiles); len(missing) > 0 {
+		result.AddWarnings(fmt.Sprintf("parts of the export are missing, so their photos were not imported: %s", strings.Join(missing, ", ")))
+	}
+	for _, folder := range slices.Sorted(maps.Keys(index.outside)) {
+		result.AddWarnings(fmt.Sprintf("photos and videos in %q were not imported, because only the folder \"Google Photos\" is: %d "+
+			"(exports in other languages can use another name for it, which is not supported)", folder, index.outside[folder]))
+	}
+	if len(index.media) == 0 {
+		result.AddWarnings("no photos or videos were found in the \"Google Photos\" folder of the zip files")
 	}
 
 	// Log skipped duplicates and count non-skipped entries.
@@ -109,7 +130,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 
 	log.Info("found %d media files in Google Takeout", result.Expected)
 
-	legacyDone := legacyImported(log, imported, toExtract)
+	alreadyDone := loggedWithoutChecksum(log, imported, toExtract)
 
 	// Group media entries by zip file to open each zip only once.
 	type zipGroup struct {
@@ -140,6 +161,9 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 		r, err := zip.OpenReader(g.zipPath)
 		if err != nil {
 			log.Error("opening zip %s: %v", g.zipPath, err)
+			for _, me := range g.entries {
+				result.RecordError(me.entryName, fmt.Sprintf("opening zip: %v", err))
+			}
 			continue
 		}
 
@@ -165,14 +189,15 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				return result, err
 			}
 
-			f, ok := zipLookup[me.entryName]
-			if !ok {
+			// The zip can have changed since it was scanned.
+			if me.fileIndex >= len(r.File) || r.File[me.fileIndex].Name != me.entryName {
 				result.RecordError(me.basename, "entry not found in zip")
 				estimator.Tick()
 				processed := result.Succeeded + result.Skipped + result.Failed
 				log.Error("[%d/%d] %sentry %s not found in zip %s", processed, result.Expected, estimator.Estimate(result.Expected-processed), me.entryName, g.zipPath)
 				continue
 			}
+			f := r.File[me.fileIndex]
 
 			// Determine destination path: album -> subdirectory, year -> flat.
 			// displayPath reflects the actual on-disk name and is used for
@@ -188,36 +213,33 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 
 			// Skip files already recorded in the import log.
 			key := importKey(me)
-			if imported[key] > 0 || (isFlattened(me) && legacyDone[me.basename]) {
+			if imported[key] > 0 || alreadyDone[me] {
 				log.Debug("skipping %s (already imported)", relPath)
 				result.RecordSkip(1)
 				zipSkipped++
 				continue
 			}
 
-			var destPath string
-			if isFlattened(me) {
-				destPath = filepath.Join(outputDir, me.basename)
-			} else {
-				destDir := filepath.Join(outputDir, me.folderName)
-				if err := os.MkdirAll(destDir, 0755); err != nil {
-					result.RecordError(me.basename, err.Error())
-					estimator.Tick()
-					processed := result.Succeeded + result.Skipped + result.Failed
-					log.Error("[%d/%d] %screating album dir %s: %v", processed, result.Expected, estimator.Estimate(result.Expected-processed), destDir, err)
-					continue
-				}
-				destPath = filepath.Join(destDir, me.basename)
+			destPath := filepath.Join(outputDir, relPath)
+			destErr := errors.New("path points outside the output directory")
+			if filepath.IsLocal(relPath) {
+				destErr = os.MkdirAll(filepath.Dir(destPath), 0755)
+			}
+			if destErr != nil {
+				result.RecordError(me.entryName, destErr.Error())
+				estimator.Tick()
+				processed := result.Succeeded + result.Skipped + result.Failed
+				log.Error("[%d/%d] %screating directory for %s: %v", processed, result.Expected, estimator.Estimate(result.Expected-processed), me.entryName, destErr)
+				continue
 			}
 
 			// Handle filename collisions.
 			if _, err := os.Stat(destPath); err == nil {
-				base := strings.TrimSuffix(me.basename, filepath.Ext(me.basename))
-				ext := filepath.Ext(me.basename)
-				dir := filepath.Dir(destPath)
+				ext := filepath.Ext(destPath)
+				base := strings.TrimSuffix(destPath, ext)
 				collisionErr := false
 				for i := 1; ; i++ {
-					destPath = filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, i, ext))
+					destPath = fmt.Sprintf("%s_%d%s", base, i, ext)
 					if _, serr := os.Stat(destPath); errors.Is(serr, os.ErrNotExist) {
 						break
 					} else if serr != nil {
@@ -233,11 +255,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 					continue
 				}
 				// Update displayPath to reflect the collision-renamed filename.
-				if isFlattened(me) {
-					displayPath = filepath.Base(destPath)
-				} else {
-					displayPath = filepath.Join(me.folderName, filepath.Base(destPath))
-				}
+				displayPath = filepath.Join(filepath.Dir(relPath), filepath.Base(destPath))
 				log.Debug("duplicate filename %s, saving as %s", me.basename, filepath.Base(destPath))
 			} else if !errors.Is(err, os.ErrNotExist) {
 				result.RecordError(me.basename, err.Error())
@@ -252,7 +270,27 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 			if cfg.beforeExtract != nil {
 				cfg.beforeExtract()
 			}
-			if err := extractFile(ctx, f, destPath); err != nil {
+			// The file gets its real name only once it is complete, so that an
+			// interrupted run cannot leave something that looks like a good photo.
+			partPath := destPath + ".part"
+			var photoDate time.Time
+			var metaErr error
+			err := extractFile(ctx, f, partPath)
+			if err == nil && !noMetadata {
+				var jd []byte
+				if me.jsonEntry != nil {
+					jd = jsonData[*me.jsonEntry]
+				}
+				if jd == nil {
+					missingSidecars++
+				}
+				photoDate, metaErr = applyTakeoutMetadata(log, me, partPath, jd)
+			}
+			if err == nil {
+				err = os.Rename(partPath, destPath)
+			}
+			if err != nil {
+				_ = os.Remove(partPath) // the first error is the one to report
 				if ctx.Err() != nil {
 					_ = r.Close()
 					return result, ctx.Err()
@@ -263,24 +301,19 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				log.Error("[%d/%d] %sextracting %s: %v", processed, result.Expected, estimator.Estimate(result.Expected-processed), me.entryName, err)
 				continue
 			}
+			if metaErr != nil {
+				log.Error("setting metadata for %s: %v", displayPath, metaErr)
+				result.Warnings = append(result.Warnings, transfer.ValidationWarning{
+					File:    displayPath,
+					Message: fmt.Sprintf("saved, but not all metadata was added: %v", metaErr),
+				})
+			}
 
 			info, statErr := os.Stat(destPath)
 			if statErr == nil {
 				result.RecordSuccess(info.Size())
 			} else {
 				result.RecordSuccess(0)
-			}
-
-			var photoDate time.Time
-			if !noMetadata {
-				var jd []byte
-				if me.jsonEntry != nil {
-					jd = jsonData[*me.jsonEntry]
-				}
-				if jd == nil {
-					missingSidecars++
-				}
-				photoDate = applyTakeoutMetadata(log, me, destPath, jd)
 			}
 
 			if err := appendImportLog(logPath, key); err != nil {
@@ -319,35 +352,25 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 }
 
 // applyTakeoutMetadata embeds metadata (title, description, creation date) into
-// the extracted file using the pre-read JSON sidecar data. If jsonData is nil,
+// the file at path using the pre-read JSON sidecar data. If jsonData is nil,
 // the file has no matched sidecar and metadata is skipped. Returns the photo
 // date used (or zero time if none was resolved) so callers can reuse it for
-// logging.
-func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, destPath string, jsonData []byte) time.Time {
+// logging. An error means that some metadata is missing; the file is still good.
+func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, path string, jsonData []byte) (time.Time, error) {
 	if jsonData == nil {
 		log.Debug("no JSON sidecar for %s, skipping metadata", entry.basename)
-		return time.Time{}
+		return time.Time{}, nil
 	}
 
 	meta, err := parseTakeoutJSON(jsonData)
 	if err != nil {
-		log.Error("parsing JSON sidecar for %s: %v", entry.basename, err)
-		return time.Time{}
+		return time.Time{}, fmt.Errorf("parsing JSON sidecar: %w", err)
 	}
 
 	photoDate := meta.PhotoTakenTime
 	if photoDate.IsZero() && !entry.zipModTime.IsZero() {
 		photoDate = entry.zipModTime
 	}
-
-	ext := strings.ToLower(filepath.Ext(destPath))
-
-	if !photoDate.IsZero() && (ext == ".mp4" || ext == ".mov") {
-		if err := mp4meta.SetCreationTime(destPath, photoDate); err != nil {
-			log.Error("setting MP4 metadata for %s: %v", entry.basename, err)
-		}
-	}
-
 	xmpMeta := xmp.Metadata{
 		Title: meta.Title,
 		// Google Photos has no titles, so Takeout puts the filename there.
@@ -355,26 +378,27 @@ func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, destPath strin
 		Description:     meta.Description,
 		CreateDate:      photoDate,
 	}
-	if !xmpMeta.IsEmpty() {
-		switch ext {
-		case ".jpg", ".jpeg":
-			if err := jpegmeta.SetMetadata(destPath, xmpMeta); err != nil {
-				log.Error("setting JPEG XMP metadata for %s: %v", entry.basename, err)
-			}
-		case ".mp4", ".mov":
-			if err := mp4meta.SetXMPMetadata(destPath, xmpMeta); err != nil {
-				log.Error("setting MP4 XMP metadata for %s: %v", entry.basename, err)
-			}
+
+	var errs []error
+	switch strings.ToLower(filepath.Ext(entry.basename)) {
+	case ".jpg", ".jpeg":
+		if !xmpMeta.IsEmpty() {
+			errs = append(errs, jpegmeta.SetMetadata(path, xmpMeta))
+		}
+	case ".mp4", ".mov":
+		if !photoDate.IsZero() {
+			errs = append(errs, mp4meta.SetCreationTime(path, photoDate))
+		}
+		if !xmpMeta.IsEmpty() {
+			errs = append(errs, mp4meta.SetXMPMetadata(path, xmpMeta))
 		}
 	}
 
+	// Last, because the steps above replace the file.
 	if !photoDate.IsZero() {
-		if err := os.Chtimes(destPath, photoDate, photoDate); err != nil {
-			log.Error("setting file time for %s: %v", entry.basename, err)
-		}
+		errs = append(errs, os.Chtimes(path, photoDate, photoDate))
 	}
-
-	return photoDate
+	return photoDate, errors.Join(errs...)
 }
 
 // readGroupSidecars reads JSON sidecar data needed by a group of media entries.
@@ -454,16 +478,18 @@ func readZipEntry(log *logging.Logger, f *zip.File, name string) []byte {
 	return data
 }
 
-func extractFile(ctx context.Context, f *zip.File, destPath string) (err error) {
+// extractFile writes a zip entry to path. The zip reader checks the size and
+// checksum. On error, the caller must remove the file.
+func extractFile(ctx context.Context, f *zip.File, path string) (err error) {
 	rc, err := f.Open()
 	if err != nil {
 		return fmt.Errorf("opening zip entry: %w", err)
 	}
 	defer func() { _ = rc.Close() }()
 
-	out, err := os.Create(destPath)
+	out, err := os.Create(path)
 	if err != nil {
-		return fmt.Errorf("creating %s: %w", destPath, err)
+		return fmt.Errorf("creating %s: %w", path, err)
 	}
 	defer func() {
 		if cerr := out.Close(); cerr != nil && err == nil {
@@ -471,20 +497,8 @@ func extractFile(ctx context.Context, f *zip.File, destPath string) (err error) 
 		}
 	}()
 
-	const maxFileSize = 10 << 30 // 10 GB
-	reader := io.LimitReader(rc, maxFileSize+1)
-	written, err := copyWithContext(ctx, out, reader)
-	if err != nil {
-		_ = out.Close()
-		_ = os.Remove(destPath)
-		return err
-	}
-	if written > maxFileSize {
-		_ = out.Close()
-		_ = os.Remove(destPath)
-		return fmt.Errorf("zip entry exceeds %d byte limit: %s", maxFileSize, f.Name)
-	}
-	return nil
+	_, err = copyWithContext(ctx, out, rc)
+	return err
 }
 
 // isFlattened reports whether an entry is extracted to the output root rather
@@ -494,32 +508,41 @@ func isFlattened(me *mediaEntry) bool {
 }
 
 // importKey returns the import log key for an entry. It includes the source
-// folder because flattened files from different years can share a filename.
-// Entries with no folder get a leading separator, so a bare filename in the log
-// always comes from an earlier version (see legacyImported).
+// folder and the checksum, because different photos can share a filename, even in
+// one folder if they are in different zip files.
 func importKey(me *mediaEntry) string {
+	return fmt.Sprintf("%s\t%08x", pathKey(me), me.crc32)
+}
+
+// pathKey is the import log key without the checksum, as earlier versions wrote it.
+// Entries with no folder get a leading separator, so a bare filename in the log
+// always comes from an even earlier version.
+func pathKey(me *mediaEntry) string {
 	return me.folderName + string(filepath.Separator) + me.basename
 }
 
-// legacyImported returns the filenames of flattened entries that a log written
-// by an earlier version shows as fully imported. Those versions logged only the
-// filename, once per extracted file. If fewer copies were logged than exist, it
-// is unknown which ones are missing, so all are extracted again: a duplicate is
-// recoverable but a skipped photo is not.
-func legacyImported(log *logging.Logger, imported map[string]int, entries []*mediaEntry) map[string]bool {
-	copies := make(map[string]int)
+// loggedWithoutChecksum returns the entries that a log written by an earlier version
+// shows as imported. Those versions logged only the path, or for flattened entries
+// only the filename, once per extracted file. If fewer copies were logged than
+// exist, it is unknown which ones are missing, so all are extracted again: a
+// duplicate is recoverable but a skipped photo is not.
+func loggedWithoutChecksum(log *logging.Logger, imported map[string]int, entries []*mediaEntry) map[*mediaEntry]bool {
+	copies := make(map[string][]*mediaEntry)
 	for _, me := range entries {
+		copies[pathKey(me)] = append(copies[pathKey(me)], me)
 		if isFlattened(me) {
-			copies[me.basename]++
+			copies[me.basename] = append(copies[me.basename], me)
 		}
 	}
-	done := make(map[string]bool)
-	for name, n := range copies {
+	done := make(map[*mediaEntry]bool)
+	for _, name := range slices.Sorted(maps.Keys(copies)) {
 		logged := imported[name]
-		if logged >= n {
-			done[name] = true
+		if logged >= len(copies[name]) {
+			for _, me := range copies[name] {
+				done[me] = true
+			}
 		} else if logged > 0 {
-			log.Info("%s: import log has %d of %d files with this name, extracting any not logged individually (may create duplicates)", name, logged, n)
+			log.Info("%s: import log has %d of %d files with this name, extracting any not logged individually (may create duplicates)", name, logged, len(copies[name]))
 		}
 	}
 	return done

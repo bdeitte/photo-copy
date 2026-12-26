@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -181,9 +182,11 @@ func isYearFolder(name string) bool {
 type mediaEntry struct {
 	zipPath      string
 	entryName    string    // full path within the zip
+	fileIndex    int       // position in the zip, since a zip can repeat a path
 	folderName   string    // immediate parent folder name
 	basename     string
 	size         uint64    // uncompressed file size
+	crc32        uint32    // checksum of the uncompressed file
 	isYearFolder bool
 	skip         bool      // true if deduped away
 	jsonEntry    *zipEntry // matched JSON sidecar, if any
@@ -198,7 +201,8 @@ type zipEntry struct {
 
 // scanIndex holds the results of scanning all Takeout zip files.
 type scanIndex struct {
-	media []*mediaEntry
+	media   []*mediaEntry
+	outside map[string]int // photos and videos outside "Google Photos", by folder
 }
 
 // folderContents groups media and JSON entries found in a single folder.
@@ -212,7 +216,7 @@ type folderContents struct {
 
 // scanZips reads directory entries from all provided zip files, classifies them,
 // matches JSON sidecars to media, and deduplicates year-folder entries that also
-// appear in an album folder (same basename and uncompressed size).
+// appear in an album folder (same basename, size and checksum).
 //
 // JSON sidecars are matched to media across all zip files, not just within the
 // same zip. Google Takeout splits large exports into multiple zip parts, and a
@@ -221,12 +225,13 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 	// Collect all entries across all zips, grouped by folder name.
 	// The same folder can appear in multiple zip parts.
 	allFolders := make(map[string]*folderContents)
+	outside := make(map[string]int)
 
 	for _, zipPath := range zipPaths {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := scanOneZip(zipPath, allFolders); err != nil {
+		if err := scanOneZip(zipPath, allFolders, outside); err != nil {
 			return nil, err
 		}
 	}
@@ -236,6 +241,10 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 	type dedupKey struct {
 		basename string
 		size     uint64
+		crc32    uint32
+	}
+	keyOf := func(me *mediaEntry) dedupKey {
+		return dedupKey{basename: normalizedBasename(me.basename), size: me.size, crc32: me.crc32}
 	}
 	albumKeys := make(map[dedupKey]bool)
 
@@ -245,23 +254,20 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 		for _, me := range fc.mediaEntries {
 			allMedia = append(allMedia, me)
 			if !me.isYearFolder {
-				albumKeys[dedupKey{basename: normalizedBasename(me.basename), size: me.size}] = true
+				albumKeys[keyOf(me)] = true
 			}
 		}
 	}
 
 	// Mark year-folder entries as skipped when an album entry
-	// with the same basename and size exists.
+	// with the same basename and contents exists.
 	for _, me := range allMedia {
-		if me.isYearFolder {
-			key := dedupKey{basename: normalizedBasename(me.basename), size: me.size}
-			if albumKeys[key] {
-				me.skip = true
-			}
+		if me.isYearFolder && albumKeys[keyOf(me)] {
+			me.skip = true
 		}
 	}
 
-	return &scanIndex{media: allMedia}, nil
+	return &scanIndex{media: allMedia, outside: outside}, nil
 }
 
 // assignSidecars matches the JSON sidecars in a folder to its media entries.
@@ -306,15 +312,16 @@ func pickSidecar(candidates []*zipEntry, zipPath string) *zipEntry {
 }
 
 // scanOneZip scans a single zip file and adds its media and JSON entries to
-// allFolders, grouped by folder name. The same folder may span multiple zips.
-func scanOneZip(zipPath string, allFolders map[string]*folderContents) error {
+// allFolders, grouped by folder name. The same folder may span multiple zips. It
+// counts media in other places in outside.
+func scanOneZip(zipPath string, allFolders map[string]*folderContents, outside map[string]int) error {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("open zip %s: %w", zipPath, err)
 	}
 	defer func() { _ = r.Close() }()
 
-	for _, f := range r.File {
+	for i, f := range r.File {
 		name := f.Name
 		// Only handle entries under "Google Photos/" with a subfolder.
 		// Google Takeout zips may use either "Google Photos/..." or
@@ -326,6 +333,9 @@ func scanOneZip(zipPath string, allFolders map[string]*folderContents) error {
 		case strings.HasPrefix(name, "Google Photos/"):
 			rest = strings.TrimPrefix(name, "Google Photos/")
 		default:
+			if media.IsSupportedFile(name) {
+				outside[topFolder(name)]++
+			}
 			continue
 		}
 		// Skip the top-level directory entry itself.
@@ -354,16 +364,20 @@ func scanOneZip(zipPath string, allFolders map[string]*folderContents) error {
 			continue
 		}
 
-		if !media.IsSupportedFile(base) {
+		// Extract files of unknown types too, since this folder holds little else
+		// and a photo that is not extracted would be lost without notice.
+		if ext := filepath.Ext(lowerBase); ext == ".html" || ext == ".htm" || ext == ".csv" {
 			continue
 		}
 
 		entry := &mediaEntry{
 			zipPath:      zipPath,
 			entryName:    name,
+			fileIndex:    i,
 			folderName:   folder,
 			basename:     base,
 			size:         f.UncompressedSize64,
+			crc32:        f.CRC32,
 			isYearFolder: isYearFolder(folder),
 			zipModTime:   f.Modified,
 		}
@@ -373,3 +387,42 @@ func scanOneZip(zipPath string, allFolders map[string]*folderContents) error {
 	return nil
 }
 
+// topFolder returns the folder of a zip entry that corresponds to one Google
+// product, such as "Takeout/Drive".
+func topFolder(name string) string {
+	parts := strings.Split(name, "/")
+	if parts[0] == "Takeout" && len(parts) > 2 {
+		return parts[0] + "/" + parts[1]
+	}
+	if len(parts) > 1 {
+		return parts[0]
+	}
+	return "the top folder"
+}
+
+// zipPartRe matches the name of one part of an export, such as
+// "takeout-20240101T000000Z-001.zip".
+var zipPartRe = regexp.MustCompile(`^(.*-)(\d{3})\.(?i:zip)$`)
+
+// missingParts returns the names of zip files that are absent although a later part
+// of the same export is present.
+func missingParts(zipPaths []string) []string {
+	parts := make(map[string][]int)
+	for _, path := range zipPaths {
+		if m := zipPartRe.FindStringSubmatch(filepath.Base(path)); m != nil {
+			n, err := strconv.Atoi(m[2])
+			if err == nil {
+				parts[m[1]] = append(parts[m[1]], n)
+			}
+		}
+	}
+	var missing []string
+	for _, prefix := range slices.Sorted(maps.Keys(parts)) {
+		for n := range slices.Max(parts[prefix]) {
+			if n > 0 && !slices.Contains(parts[prefix], n) {
+				missing = append(missing, fmt.Sprintf("%s%03d.zip", prefix, n))
+			}
+		}
+	}
+	return missing
+}
