@@ -182,3 +182,17 @@ func TestUpload_WarnsAboutSymbolicLinks(t *testing.T) {
 		t.Errorf("warnings = %v, want one that names link.jpg", result.Warnings)
 	}
 }
+
+func TestUpload_FileTypes(t *testing.T) {
+	bucket := startLocalS3(t)
+	dir := writeFiles(t, map[string]string{"IMG_1.CR3": "raw", "IMG_1.xmp": "edits"})
+
+	result, err := newLocalClient().Upload(context.Background(), dir, "bucket", "", true, 0, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, filepath.Join(bucket, "IMG_1.CR3"), "raw")
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0].Message, ".xmp: 1") {
+		t.Errorf("warnings = %v, want one about the .xmp file", result.Warnings)
+	}
+}

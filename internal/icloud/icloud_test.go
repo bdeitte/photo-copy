@@ -1,6 +1,7 @@
 package icloud
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -107,7 +108,7 @@ func TestCollectFiles_Basic(t *testing.T) {
 		}
 	}
 
-	files, err := collectFiles(tmpDir, 0, nil)
+	files, _, _, err := collectFiles(context.Background(), tmpDir, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -124,7 +125,7 @@ func TestCollectFiles_WithLimit(t *testing.T) {
 		}
 	}
 
-	files, err := collectFiles(tmpDir, 2, nil)
+	files, _, _, err := collectFiles(context.Background(), tmpDir, 2, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

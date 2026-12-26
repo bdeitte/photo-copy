@@ -90,6 +90,17 @@ func (c *Client) Upload(ctx context.Context, inputDir, bucket, prefix string, me
 	}
 	defer func() { _ = os.Remove(setup.configPath) }()
 
+	if mediaOnly {
+		// rclone reports an unreadable directory itself.
+		found, err := media.Scan(ctx, inputDir, media.IsSupportedFile)
+		if err != nil {
+			c.log.Debug("looking for unsupported files: %v", err)
+		} else {
+			found.Links = nil // rclone reports these too
+			result.AddWarnings(found.Warnings()...)
+		}
+	}
+
 	filterFlags := buildFilterArgs(mediaOnly, dateRange)
 	dateFlags := buildDateRangeFlags(dateRange)
 

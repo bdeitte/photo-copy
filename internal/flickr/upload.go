@@ -23,34 +23,23 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	c.log.Debug("starting Flickr upload from %s", inputDir)
 	result := transfer.NewResult("flickr", "upload", inputDir)
 
-	var files []string
-	seenDirs := make(map[string]bool)
-	err := filepath.WalkDir(inputDir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if media.IsSupportedFile(d.Name()) {
-			rel, relErr := filepath.Rel(inputDir, path)
-			if relErr != nil {
-				return fmt.Errorf("computing relative path: %w", relErr)
-			}
-			dir := filepath.Dir(rel)
-			if dir != "." && !seenDirs[dir] {
-				seenDirs[dir] = true
-				c.log.Info("uploading files from subdirectory: %s", dir)
-			}
-			files = append(files, rel)
-		}
-		return nil
+	// Flickr rejects RAW files, and a folder of them would look like an outage and
+	// abort the upload.
+	found, err := media.Scan(ctx, inputDir, func(name string) bool {
+		return media.IsSupportedFile(name) && !media.IsRaw(name)
 	})
 	if err != nil {
 		return result, fmt.Errorf("scanning input dir: %w", err)
+	}
+	result.AddWarnings(found.Warnings()...)
+
+	files := found.Files
+	seenDirs := make(map[string]bool)
+	for _, relPath := range files {
+		if dir := filepath.Dir(relPath); dir != "." && !seenDirs[dir] {
+			seenDirs[dir] = true
+			c.log.Info("uploading files from subdirectory: %s", dir)
+		}
 	}
 
 	if len(files) == 0 {
@@ -60,9 +49,9 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	}
 
 	// Filter by date range (before applying limit)
+	dateFiltered := 0
 	if dateRange != nil {
 		var filtered []string
-		dateFiltered := 0
 		for _, relPath := range files {
 			if err := ctx.Err(); err != nil {
 				return result, err
@@ -95,10 +84,11 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 
 	if limit > 0 && len(files) > limit {
 		c.log.Info("limiting upload to %d of %d files", limit, len(files))
+		result.Limited = true
 		files = files[:limit]
 	}
 
-	result.Expected = len(files)
+	result.Expected = len(files) + dateFiltered
 	c.log.Info("found %d media files to upload", len(files))
 	estimator := transfer.NewEstimator()
 

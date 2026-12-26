@@ -55,7 +55,12 @@ func TestIsSupportedFile_CaseSensitivity(t *testing.T) {
 func TestSupportedExtensions_Complete(t *testing.T) {
 	exts := SupportedExtensions()
 
-	expected := []string{".jpg", ".jpeg", ".png", ".tiff", ".tif", ".gif", ".heic", ".webp", ".mp4", ".mov", ".avi", ".mkv"}
+	expected := []string{
+		".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".tiff", ".tif", ".gif", ".bmp", ".heic", ".heif", ".avif", ".webp", ".jxl",
+		".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".mpg", ".mpeg", ".mts", ".m2ts", ".3gp", ".3g2",
+		".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".sr2", ".srf", ".raf", ".rw2", ".orf", ".pef", ".srw",
+		".x3f", ".rwl", ".3fr", ".iiq", ".gpr", ".raw",
+	}
 	extSet := make(map[string]bool)
 	for _, ext := range exts {
 		extSet[ext] = true

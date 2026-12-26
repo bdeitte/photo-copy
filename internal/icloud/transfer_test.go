@@ -292,6 +292,33 @@ done`, runs))
 	}
 }
 
+func TestUpload_KeepsLivePhotosInOneBatch(t *testing.T) {
+	requireDarwin(t)
+	// osxphotos gets both files of a live photo in one run, or imports two items.
+	runs := filepath.Join(t.TempDir(), "runs")
+	installFakeTool(t, "PHOTO_COPY_OSXPHOTOS_PATH", fmt.Sprintf(`
+while [ "$1" != "--" ]; do shift; done
+shift
+line=""
+for f in "$@"; do line="$line ${f##*/}"; done
+echo $line >> '%s'`, runs))
+	dir := uploadDir(t, "a.jpg", "b.HEIC", "b.MOV", "c.jpg", "c.png", "c.webp")
+	client := newTestClient()
+	client.batchSize = 2
+
+	if _, err := client.Upload(context.Background(), dir, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three files with one name do not fit in a batch, so those are split.
+	if want := "a.jpg\nb.HEIC b.MOV\nc.jpg c.png\nc.webp\n"; string(data) != want {
+		t.Errorf("batches:\n%swant:\n%s", data, want)
+	}
+}
+
 func TestUpload_WarnsWhenFilesAreUnaccountedFor(t *testing.T) {
 	requireDarwin(t)
 	installFakeTool(t, "PHOTO_COPY_OSXPHOTOS_PATH", "echo 'Done: imported 0 file groups, 0 errors'")

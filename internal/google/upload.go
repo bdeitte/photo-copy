@@ -53,10 +53,12 @@ func (c *Client) batchCreateURL() string {
 func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRange *daterange.DateRange) (*transfer.Result, error) {
 	result := transfer.NewResult("google-photos", "upload", inputDir)
 
-	files, err := collectMediaFiles(ctx, inputDir)
+	found, err := media.Scan(ctx, inputDir, media.IsSupportedFile)
 	if err != nil {
 		return result, fmt.Errorf("collecting media files: %w", err)
 	}
+	result.AddWarnings(found.Warnings()...)
+	files := found.Files
 
 	c.log.Info("found %d media files in %s", len(files), inputDir)
 
@@ -75,9 +77,9 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	}
 
 	// Filter by date range
+	dateFiltered := 0
 	if dateRange != nil {
 		var filtered []string
-		dateFiltered := 0
 		for _, relPath := range toUpload {
 			if err := ctx.Err(); err != nil {
 				return result, err
@@ -125,7 +127,7 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		toUpload = toUpload[:limit]
 	}
 
-	result.Expected = len(toUpload) + len(uploaded)
+	result.Expected = len(toUpload) + len(uploaded) + dateFiltered
 	result.RecordSkip(len(uploaded))
 
 	// Log subdirectories after all filtering is done
@@ -316,34 +318,6 @@ func checkMediaItemCreated(body []byte) error {
 		}
 	}
 	return nil
-}
-
-// collectMediaFiles walks a directory recursively and returns relative paths
-// of supported media files. It stops with the context's error if ctx is cancelled.
-func collectMediaFiles(ctx context.Context, dir string) ([]string, error) {
-	var files []string
-
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if media.IsSupportedFile(d.Name()) {
-			rel, relErr := filepath.Rel(dir, path)
-			if relErr != nil {
-				return fmt.Errorf("computing relative path: %w", relErr)
-			}
-			files = append(files, rel)
-		}
-		return nil
-	})
-
-	return files, err
 }
 
 // loadUploadLog reads the upload log and returns a set of already-uploaded filenames.

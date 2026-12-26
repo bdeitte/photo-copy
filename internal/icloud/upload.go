@@ -3,7 +3,6 @@ package icloud
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -36,10 +35,12 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		return result, fmt.Errorf("resolving input directory: %w", err)
 	}
 
-	files, err := collectFiles(absDir, limit, dateRange)
+	files, limited, warnings, err := collectFiles(ctx, absDir, limit, dateRange)
 	if err != nil {
 		return result, fmt.Errorf("scanning files: %w", err)
 	}
+	result.Limited = limited
+	result.AddWarnings(warnings...)
 
 	// Log subdirectories found
 	seenDirs := make(map[string]bool)
@@ -68,12 +69,9 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	tracker := &importTracker{log: c.log, result: result, dir: absDir, estimator: transfer.NewEstimator()}
 
 	// Batch files to avoid exceeding OS ARG_MAX limit (~256KB on macOS).
-	for i := 0; i < len(files); i += c.batchSize {
-		end := i + c.batchSize
-		if end > len(files) {
-			end = len(files)
-		}
-		tracker.files = files[i:end]
+	for rest := files; len(rest) > 0; {
+		n := splitPoint(rest, c.batchSize)
+		tracker.files, rest = rest[:n], rest[n:]
 		tracker.group = nil
 		tracker.match = ""
 
@@ -101,38 +99,48 @@ func buildUploadArgs(files []string) []string {
 	return append(args, files...)
 }
 
-// collectFiles walks inputDir and returns paths of supported media files,
-// applying limit and date-range filters.
-func collectFiles(inputDir string, limit int, dateRange *daterange.DateRange) ([]string, error) {
-	var files []string
+// splitPoint returns how many files to take from the start of files, at most limit.
+// It keeps files that differ only in their extension together, because osxphotos
+// makes one live photo out of an image and a video only if it gets both at once.
+func splitPoint(files []string, limit int) int {
+	if len(files) <= limit {
+		return len(files)
+	}
+	stem := func(path string) string { return strings.TrimSuffix(path, filepath.Ext(path)) }
+	for n := limit; n > 0; n-- {
+		if stem(files[n-1]) != stem(files[n]) {
+			return n
+		}
+	}
+	return limit
+}
 
-	err := filepath.WalkDir(inputDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
+// collectFiles returns the paths of the media files in inputDir, after applying the
+// limit and date range. It reports whether the limit left files out, and warnings
+// about other files that are not included.
+func collectFiles(ctx context.Context, inputDir string, limit int, dateRange *daterange.DateRange) (files []string, limited bool, warnings []string, err error) {
+	found, err := media.Scan(ctx, inputDir, media.IsSupportedFile)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	for _, rel := range found.Files {
+		if err := ctx.Err(); err != nil {
+			return nil, false, nil, err
 		}
-		if d.IsDir() {
-			return nil
-		}
-		if !media.IsSupportedFile(path) {
-			return nil
-		}
-
+		path := filepath.Join(inputDir, rel)
 		if dateRange != nil {
 			fileDate := mediadate.ResolveDate(path)
 			if !fileDate.IsZero() && !dateRange.Contains(fileDate) {
-				return nil
+				continue
 			}
 		}
-
 		files = append(files, path)
-
-		if limit > 0 && len(files) >= limit {
-			return filepath.SkipAll
-		}
-		return nil
-	})
-
-	return files, err
+	}
+	if limit > 0 && len(files) > limit {
+		files = files[:splitPoint(files, limit)]
+		limited = true
+	}
+	return files, limited, found.Warnings(), nil
 }
 
 // osxphotos puts an emoji before any line that contains "error" or "warning",

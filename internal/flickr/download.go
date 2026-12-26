@@ -158,7 +158,7 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 			if dateRange != nil {
 				if photoDate.IsZero() {
 					c.log.Info("including %s despite date range filter: no date available", photo.ID)
-				} else if !dateRange.Contains(photoDate) {
+				} else if !dateRange.Contains(daterange.WallClock(photoDate)) {
 					result.RecordSkip(1)
 					pageDateFiltered++
 					c.log.Debug("skipping %s: date %s outside range", photo.ID, photoDate.Format("2006-01-02"))

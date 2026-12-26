@@ -50,39 +50,6 @@ func TestUploadLog_SaveAndLoad(t *testing.T) {
 	}
 }
 
-func TestCollectMediaFiles_IncludesSubdirectories(t *testing.T) {
-	tmpDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(tmpDir, "photo.jpg"), []byte("fake"), 0644)
-	_ = os.MkdirAll(filepath.Join(tmpDir, "album"), 0755)
-	_ = os.WriteFile(filepath.Join(tmpDir, "album", "nested.jpg"), []byte("fake"), 0644)
-	_ = os.WriteFile(filepath.Join(tmpDir, "readme.txt"), []byte("fake"), 0644)
-
-	files, err := collectMediaFiles(context.Background(), tmpDir)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(files) != 2 {
-		t.Fatalf("expected 2 media files (including nested), got %d: %v", len(files), files)
-	}
-}
-
-func TestCollectMediaFiles_ReturnsRelativePaths(t *testing.T) {
-	tmpDir := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(tmpDir, "sub"), 0755)
-	_ = os.WriteFile(filepath.Join(tmpDir, "sub", "pic.jpg"), []byte("fake"), 0644)
-
-	files, err := collectMediaFiles(context.Background(), tmpDir)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(files) != 1 {
-		t.Fatalf("expected 1 file, got %d", len(files))
-	}
-	if files[0] != filepath.Join("sub", "pic.jpg") {
-		t.Errorf("expected relative path %q, got %q", filepath.Join("sub", "pic.jpg"), files[0])
-	}
-}
-
 func newTestGoogleClient() *Client {
 	return &Client{
 		httpClient: &http.Client{},
@@ -238,17 +205,6 @@ func TestUploadLog_Deduplication(t *testing.T) {
 
 	if len(log) != 2 {
 		t.Errorf("expected 2 unique entries, got %d", len(log))
-	}
-}
-
-func TestCollectMediaFiles_EmptyDir(t *testing.T) {
-	tmpDir := t.TempDir()
-	files, err := collectMediaFiles(context.Background(), tmpDir)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(files) != 0 {
-		t.Fatalf("expected 0 files, got %d", len(files))
 	}
 }
 
