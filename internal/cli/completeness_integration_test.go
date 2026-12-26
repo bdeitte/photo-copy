@@ -3,6 +3,8 @@
 package cli
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -288,8 +290,11 @@ func TestGoogleUpload_ReadsLogsOfEarlierVersions(t *testing.T) {
 	setupGoogleConfig(t, configDir)
 	for name, content := range map[string]string{
 		"path.jpg": "photo", "size.jpg": "photo", "changed.jpg": "longer photo", "was-empty.jpg": "new photo",
-		// Earlier versions logged only a path, then a path and a size.
-		".photo-copy-upload.log": "path.jpg\nsize.jpg\t5\nchanged.jpg\t5\nwas-empty.jpg\t0\n",
+		"four.jpg": "photo", "four-changed.jpg": "other",
+		// Earlier versions logged only a path, then a path and a size, then also a
+		// modification time and a checksum.
+		".photo-copy-upload.log": "path.jpg\nsize.jpg\t5\nchanged.jpg\t5\nwas-empty.jpg\t0\n" +
+			fmt.Sprintf("four.jpg\t5\t1700000000000000000\t%[1]x\nfour-changed.jpg\t5\t1700000000000000000\t%[1]x\n", sha256.Sum256([]byte("photo"))),
 	} {
 		if err := os.WriteFile(filepath.Join(inputDir, name), []byte(content), 0644); err != nil {
 			t.Fatal(err)
@@ -312,7 +317,7 @@ func TestGoogleUpload_ReadsLogsOfEarlierVersions(t *testing.T) {
 			uploads = append(uploads, string(r.Body))
 		}
 	}
-	if want := []string{"longer photo", "new photo"}; !slices.Equal(uploads, want) {
+	if want := []string{"longer photo", "other", "new photo"}; !slices.Equal(uploads, want) {
 		t.Errorf("uploaded %q, want %q", uploads, want)
 	}
 }

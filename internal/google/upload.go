@@ -383,8 +383,10 @@ func (u uploadedFile) matches(ctx context.Context, path string) bool {
 }
 
 // uploadLogRe matches an upload log line: path, size and SHA-256, separated by tabs.
-// Earlier versions logged only the path and size, or only the path.
-var uploadLogRe = regexp.MustCompile(`^(.*)\t(\d+)(?:\t([0-9a-f]{64}))?$`)
+// Earlier versions logged only the path, only the path and size, or also a modification
+// time before the checksum, which is ignored. The path ends with a file extension, so it
+// cannot be confused with the numbers after it.
+var uploadLogRe = regexp.MustCompile(`^(.*?)\t(\d+)(?:\t-?\d+)?(?:\t([0-9a-f]{64}))?$`)
 
 // loadUploadLog reads the upload log and returns the uploaded files by relative path.
 func loadUploadLog(path string) (map[string]uploadedFile, error) {
