@@ -81,6 +81,9 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 
 	// Filter already uploaded files. A file that changed since then, or another
 	// one that now has the same name, is uploaded.
+	if len(uploaded) > 0 {
+		c.log.Info("comparing files with the upload log (this may take a while)...")
+	}
 	var toUpload []string
 	alreadyUploaded := 0
 	for _, f := range files {
@@ -234,11 +237,6 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 // uploadBytes uploads raw file bytes and returns an upload token and what was
 // uploaded.
 func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (token string, file uploadedFile, err error) {
-	// Read this first. If the file changes in between, the next run notices.
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return "", uploadedFile{}, fmt.Errorf("reading file: %w", err)
-	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return "", uploadedFile{}, fmt.Errorf("reading file: %w", err)
@@ -269,11 +267,7 @@ func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (to
 		return "", uploadedFile{}, fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
-	file = uploadedFile{
-		size:    int64(len(data)),
-		modTime: info.ModTime().UnixNano(),
-		sha256:  fmt.Sprintf("%x", sha256.Sum256(data)),
-	}
+	file = uploadedFile{size: int64(len(data)), sha256: fmt.Sprintf("%x", sha256.Sum256(data))}
 	return string(body), file, nil
 }
 
@@ -354,25 +348,26 @@ func checkMediaItemCreated(body []byte) error {
 	return nil
 }
 
-// uploadedFile identifies the contents of an uploaded file. It is empty for files that
-// an earlier version logged by path only.
+// uploadedFile identifies the contents of an uploaded file.
 type uploadedFile struct {
-	size    int64
-	modTime int64 // Unix time in nanoseconds
-	sha256  string
+	size   int64  // unknownSize if an earlier version logged only the path
+	sha256 string // empty if an earlier version logged only the path and size
 }
 
-// matches reports whether the file at path still has the contents that were uploaded.
-// It reads the file only if the size is the same and the modification time is not.
+const unknownSize = -1
+
+// matches reports whether the file at path still has the contents that were uploaded,
+// as far as the log can tell. It reads the whole file, because a different photo can
+// have the same size and modification time.
 func (u uploadedFile) matches(ctx context.Context, path string) bool {
-	if u.sha256 == "" {
+	if u.size == unknownSize {
 		return true
 	}
 	info, err := os.Stat(path)
 	if err != nil || info.Size() != u.size {
 		return false
 	}
-	if info.ModTime().UnixNano() == u.modTime {
+	if u.sha256 == "" {
 		return true
 	}
 	f, err := os.Open(path)
@@ -387,8 +382,9 @@ func (u uploadedFile) matches(ctx context.Context, path string) bool {
 	return fmt.Sprintf("%x", hash.Sum(nil)) == u.sha256
 }
 
-// uploadLogRe matches an upload log line: path, size, modification time and SHA-256.
-var uploadLogRe = regexp.MustCompile(`^(.*)\t(\d+)\t(-?\d+)\t([0-9a-f]{64})$`)
+// uploadLogRe matches an upload log line: path, size and SHA-256, separated by tabs.
+// Earlier versions logged only the path and size, or only the path.
+var uploadLogRe = regexp.MustCompile(`^(.*)\t(\d+)(?:\t([0-9a-f]{64}))?$`)
 
 // loadUploadLog reads the upload log and returns the uploaded files by relative path.
 func loadUploadLog(path string) (map[string]uploadedFile, error) {
@@ -408,18 +404,16 @@ func loadUploadLog(path string) (map[string]uploadedFile, error) {
 		line := scanner.Text()
 		m := uploadLogRe.FindStringSubmatch(line)
 		if m == nil {
-			// Earlier versions logged only the path.
 			if line = strings.TrimSpace(line); line != "" {
-				result[line] = uploadedFile{}
+				result[line] = uploadedFile{size: unknownSize}
 			}
 			continue
 		}
-		size, sizeErr := strconv.ParseInt(m[2], 10, 64)
-		modTime, timeErr := strconv.ParseInt(m[3], 10, 64)
-		if err := errors.Join(sizeErr, timeErr); err != nil {
+		size, err := strconv.ParseInt(m[2], 10, 64)
+		if err != nil {
 			return nil, fmt.Errorf("reading upload log: %w", err)
 		}
-		result[m[1]] = uploadedFile{size: size, modTime: modTime, sha256: m[4]}
+		result[m[1]] = uploadedFile{size: size, sha256: m[3]}
 	}
 
 	return result, scanner.Err()
@@ -437,6 +431,6 @@ func appendUploadLog(path, filename string, file uploadedFile) (err error) {
 		}
 	}()
 
-	_, err = fmt.Fprintf(f, "%s\t%d\t%d\t%s\n", filename, file.size, file.modTime, file.sha256)
+	_, err = fmt.Fprintf(f, "%s\t%d\t%s\n", filename, file.size, file.sha256)
 	return err
 }

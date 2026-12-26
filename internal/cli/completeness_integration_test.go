@@ -253,9 +253,13 @@ func TestGoogleUpload_UploadsChangedFileAgain(t *testing.T) {
 	t.Setenv("PHOTO_COPY_GOOGLE_TOKEN", "skip")
 
 	// The second run has nothing to do, although the file was written again. For the
-	// third, another photo of the same size took the name.
+	// third, another photo of the same size and date took the name.
+	date := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
 	for _, content := range []string{"first photo", "first photo", "other photo"} {
 		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, date, date); err != nil {
 			t.Fatal(err)
 		}
 		if err := executeCmd(t, "google", "upload", inputDir); err != nil {
@@ -274,6 +278,41 @@ func TestGoogleUpload_UploadsChangedFileAgain(t *testing.T) {
 		}
 	}
 	if want := []string{"first photo", "other photo"}; !slices.Equal(uploads, want) {
+		t.Errorf("uploaded %q, want %q", uploads, want)
+	}
+}
+
+func TestGoogleUpload_ReadsLogsOfEarlierVersions(t *testing.T) {
+	inputDir := t.TempDir()
+	configDir := t.TempDir()
+	setupGoogleConfig(t, configDir)
+	for name, content := range map[string]string{
+		"path.jpg": "photo", "size.jpg": "photo", "changed.jpg": "longer photo", "was-empty.jpg": "new photo",
+		// Earlier versions logged only a path, then a path and a size.
+		".photo-copy-upload.log": "path.jpg\nsize.jpg\t5\nchanged.jpg\t5\nwas-empty.jpg\t0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(inputDir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mock := mockserver.NewGoogle(t).
+		OnUploadBytes(mockserver.RespondBytes(200, []byte("token"))).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
+		Start()
+	setTestEnv(t, configDir)
+	t.Setenv("PHOTO_COPY_GOOGLE_API_URL", mock.BaseURL)
+	t.Setenv("PHOTO_COPY_GOOGLE_TOKEN", "skip")
+
+	if err := executeCmd(t, "google", "upload", inputDir); err != nil {
+		t.Fatal(err)
+	}
+	var uploads []string
+	for _, r := range mock.Requests() {
+		if r.Path == "/v1/uploads" {
+			uploads = append(uploads, string(r.Body))
+		}
+	}
+	if want := []string{"longer photo", "new photo"}; !slices.Equal(uploads, want) {
 		t.Errorf("uploaded %q, want %q", uploads, want)
 	}
 }

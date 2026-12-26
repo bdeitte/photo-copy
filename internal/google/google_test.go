@@ -30,7 +30,7 @@ func TestLoadUploadLog_Empty(t *testing.T) {
 	}
 }
 
-var testUploadedFile = uploadedFile{size: 5, modTime: -1, sha256: strings.Repeat("0a", 32)}
+var testUploadedFile = uploadedFile{size: 5, sha256: strings.Repeat("0a", 32)}
 
 func TestUploadLog_SaveAndLoad(t *testing.T) {
 	tmpDir := t.TempDir()
