@@ -49,6 +49,7 @@ type Client struct {
 
 	// Testing override — empty string uses production default (env var then hardcoded).
 	apiBaseURL string
+	dailyLimit int // zero uses the production limit
 }
 
 // NewClient creates a new Google Photos client with OAuth2 authentication.

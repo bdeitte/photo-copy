@@ -206,7 +206,7 @@ func TestGoogleUpload_PartialFailure(t *testing.T) {
 	if len(logLines) != 1 {
 		t.Errorf("upload log has %d entries, want 1 (only successful file)", len(logLines))
 	}
-	if len(logLines) > 0 && logLines[0] != "a_good.jpg" {
+	if len(logLines) > 0 && !strings.HasPrefix(logLines[0], "a_good.jpg\t") {
 		t.Errorf("upload log entry = %q, want a_good.jpg", logLines[0])
 	}
 }
@@ -283,7 +283,7 @@ func TestGoogleUpload_NestedSubdirectories(t *testing.T) {
 	logLines := readLines(t, filepath.Join(inputDir, ".photo-copy-upload.log"))
 	hasNested := false
 	for _, line := range logLines {
-		if line == filepath.Join("album", "nested.jpg") {
+		if strings.HasPrefix(line, filepath.Join("album", "nested.jpg")+"\t") {
 			hasNested = true
 		}
 	}
@@ -374,7 +374,7 @@ func TestGoogleUpload_DateRange(t *testing.T) {
 	if len(logLines) != 1 {
 		t.Errorf("upload log has %d entries, want 1", len(logLines))
 	}
-	if len(logLines) > 0 && logLines[0] != "in_range.jpg" {
+	if len(logLines) > 0 && !strings.HasPrefix(logLines[0], "in_range.jpg\t") {
 		t.Errorf("upload log entry = %q, want in_range.jpg", logLines[0])
 	}
 

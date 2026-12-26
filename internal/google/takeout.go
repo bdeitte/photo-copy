@@ -386,7 +386,8 @@ func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, path string, j
 			errs = append(errs, jpegmeta.SetMetadata(path, xmpMeta))
 		}
 	case ".mp4", ".mov":
-		if !photoDate.IsZero() {
+		// The date from the zip file is only the last resort.
+		if !meta.PhotoTakenTime.IsZero() || (!photoDate.IsZero() && !mp4meta.HasCreationTime(path)) {
 			errs = append(errs, mp4meta.SetCreationTime(path, photoDate))
 		}
 		if !xmpMeta.IsEmpty() {

@@ -54,6 +54,7 @@ func newGoogleUploadCmd(opts *rootOpts) *cobra.Command {
 
 			result, err := client.Upload(cmd.Context(), inputDir, opts.limit, opts.parsedDateRange)
 			if err != nil {
+				transfer.HandleStopped(result, log, inputDir, err)
 				return err
 			}
 			transfer.HandleResult(result, log, inputDir)
@@ -94,6 +95,7 @@ Then run:
 			log := logging.New(opts.debug, nil)
 			result, err := google.ImportTakeout(cmd.Context(), args[0], args[1], log, opts.noMetadata)
 			if err != nil {
+				transfer.HandleStopped(result, log, args[1], err)
 				return err
 			}
 			transfer.HandleResult(result, log, args[1])

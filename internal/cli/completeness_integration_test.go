@@ -6,9 +6,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/briandeitte/photo-copy/internal/mp4meta"
 	"github.com/briandeitte/photo-copy/internal/testutil/mockserver"
 )
 
@@ -107,5 +110,157 @@ func TestUploads_DateRangeCountsAddUp(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertContainsAll(t, stderr, "files: 1 succeeded, 1 skipped", "status: OK")
+	}
+}
+
+func TestFlickrDownload_RejectsWhatIsNotThePhoto(t *testing.T) {
+	photos := []map[string]string{{"id": "1", "secret": "a", "server": "1"}}
+	tests := map[string]struct {
+		response mockserver.HandlerFunc
+		want     string
+	}{
+		"error page": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte("<html>Bad, bad panda</html>"))
+		}, "a page of type text/html"},
+		"empty file": {mockserver.RespondStatus(200), "empty file"},
+		"placeholder": {func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "photo_unavailable.png") {
+				_, _ = w.Write(testImageData)
+				return
+			}
+			http.Redirect(w, r, "/download/photo_unavailable.png", http.StatusFound)
+		}, "404"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			outputDir := t.TempDir()
+			startFlickrDownload(t, photos, tt.response)
+			if err := executeCmd(t, "flickr", "download", outputDir); err != nil {
+				t.Fatal(err)
+			}
+			assertContainsAll(t, readReport(t, outputDir), "failed:    1\n", tt.want)
+			// Neither the file nor a log entry may exist, or the photo is never retried.
+			for _, unwanted := range []string{"1_a.jpg", "1_a.jpg.part", "transfer.log"} {
+				if _, err := os.Stat(filepath.Join(outputDir, unwanted)); !os.IsNotExist(err) {
+					t.Errorf("%s should not exist (stat error: %v)", unwanted, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFlickrDownload_ReportsMissingMetadata(t *testing.T) {
+	outputDir := t.TempDir()
+	startFlickrDownload(t, []map[string]string{{"id": "1", "secret": "a", "server": "1", "title": "T"}},
+		mockserver.RespondBytes(200, []byte("not really a JPEG")))
+	if err := executeCmd(t, "flickr", "download", outputDir); err != nil {
+		t.Fatal(err)
+	}
+	assertContainsAll(t, readReport(t, outputDir), "succeeded: 1\n", "[1_a.jpg] saved, but not all metadata was added")
+}
+
+func TestFlickrDownload_StoppedEarlyReportsPartialResult(t *testing.T) {
+	outputDir := t.TempDir()
+	configDir := t.TempDir()
+	setupFlickrConfig(t, configDir)
+	photos := []map[string]string{{"id": "1", "secret": "a", "server": "1"}}
+	var mock *mockserver.FlickrMock
+	mock = mockserver.NewFlickr(t).
+		OnGetPhotos(mockserver.RespondSequence(
+			mockserver.RespondJSON(200, flickrPhotosResponse(photos, 1, 2, 2)),
+			mockserver.RespondStatus(500))).
+		OnGetSizes(func(w http.ResponseWriter, r *http.Request) {
+			mockserver.RespondJSON(200, flickrSizesResponse(mock.Server.URL+"/download/1.jpg"))(w, r)
+		}).
+		OnDownload(mockserver.RespondBytes(200, testImageData)).
+		Start()
+	setTestEnv(t, configDir)
+	t.Setenv("PHOTO_COPY_FLICKR_API_URL", mock.APIURL)
+
+	if err := executeCmd(t, "flickr", "download", outputDir); err == nil {
+		t.Fatal("expected an error")
+	}
+	assertContainsAll(t, readReport(t, outputDir), "succeeded: 1\n", "transfer stopped early")
+}
+
+func TestFlickrDownload_UploadDateDoesNotReplaceCameraDate(t *testing.T) {
+	recorded := time.Date(2015, 3, 4, 5, 6, 7, 0, time.UTC)
+	source := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(source, buildMinimalMP4(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mp4meta.SetCreationTime(source, recorded); err != nil {
+		t.Fatal(err)
+	}
+	video, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outputDir := t.TempDir()
+	configDir := t.TempDir()
+	setupFlickrConfig(t, configDir)
+	// Flickr does not know when the video was taken.
+	photos := []map[string]string{{"id": "1", "secret": "a", "server": "1", "datetaken": "1970-01-01 00:00:00", "dateupload": "1592234567"}}
+	var mock *mockserver.FlickrMock
+	mock = mockserver.NewFlickr(t).
+		OnGetPhotos(mockserver.RespondJSON(200, flickrPhotosResponse(photos, 1, 1, 1))).
+		OnGetSizes(func(w http.ResponseWriter, r *http.Request) {
+			mockserver.RespondJSON(200, flickrMultiSizesResponse([]map[string]string{
+				{"label": "Video Original", "source": mock.Server.URL + "/download/video.mp4"},
+			}))(w, r)
+		}).
+		OnDownload(mockserver.RespondBytes(200, video)).
+		Start()
+	setTestEnv(t, configDir)
+	t.Setenv("PHOTO_COPY_FLICKR_API_URL", mock.APIURL)
+	if err := executeCmd(t, "flickr", "download", outputDir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := mp4meta.ReadCreationTime(filepath.Join(outputDir, "1_a.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Equal(recorded) {
+		t.Errorf("creation time = %v, want the recorded %v", got, recorded)
+	}
+}
+
+func TestGoogleUpload_UploadsChangedFileAgain(t *testing.T) {
+	inputDir := t.TempDir()
+	configDir := t.TempDir()
+	setupGoogleConfig(t, configDir)
+	path := filepath.Join(inputDir, "IMG_0001.jpg")
+	mock := mockserver.NewGoogle(t).
+		OnUploadBytes(mockserver.RespondBytes(200, []byte("token"))).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
+		Start()
+	setTestEnv(t, configDir)
+	t.Setenv("PHOTO_COPY_GOOGLE_API_URL", mock.BaseURL)
+	t.Setenv("PHOTO_COPY_GOOGLE_TOKEN", "skip")
+
+	// The second run has nothing to do. For the third, another photo took the name.
+	for _, content := range []string{"first photo", "first photo", "another photo"} {
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := executeCmd(t, "google", "upload", inputDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var uploads []string
+	for _, r := range mock.Requests() {
+		if r.Path == "/v1/uploads" {
+			uploads = append(uploads, string(r.Body))
+			continue
+		}
+		// Google Photos shows the description as text that the user wrote.
+		if strings.Contains(string(r.Body), "description") {
+			t.Errorf("request sets a description: %s", r.Body)
+		}
+	}
+	if want := []string{"first photo", "another photo"}; !slices.Equal(uploads, want) {
+		t.Errorf("uploaded %q, want %q", uploads, want)
 	}
 }

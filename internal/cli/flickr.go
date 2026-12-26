@@ -69,6 +69,7 @@ func runFlickrDownload(cmd *cobra.Command, opts *rootOpts, outputDir string) err
 	}
 	result, err := client.Download(cmd.Context(), outputDir, opts.limit, opts.noMetadata, opts.parsedDateRange)
 	if err != nil {
+		transfer.HandleStopped(result, log, outputDir, err)
 		return err
 	}
 	validateFlickrTransferLog(result, outputDir, log)

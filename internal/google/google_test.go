@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,10 +34,10 @@ func TestUploadLog_SaveAndLoad(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "upload.log")
 
-	if err := appendUploadLog(logPath, "photo1.jpg"); err != nil {
+	if err := appendUploadLog(logPath, "photo1.jpg", 5); err != nil {
 		t.Fatalf("append failed: %v", err)
 	}
-	if err := appendUploadLog(logPath, "photo2.jpg"); err != nil {
+	if err := appendUploadLog(logPath, "photo2.jpg", 5); err != nil {
 		t.Fatalf("append failed: %v", err)
 	}
 
@@ -45,7 +46,7 @@ func TestUploadLog_SaveAndLoad(t *testing.T) {
 		t.Fatalf("load failed: %v", err)
 	}
 
-	if !log["photo1.jpg"] || !log["photo2.jpg"] {
+	if log["photo1.jpg"] != 5 || log["photo2.jpg"] != 5 {
 		t.Fatalf("expected both photos in log, got: %v", log)
 	}
 }
@@ -194,9 +195,9 @@ func TestUploadLog_Deduplication(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "upload.log")
 
-	_ = appendUploadLog(logPath, "photo1.jpg")
-	_ = appendUploadLog(logPath, "photo1.jpg")
-	_ = appendUploadLog(logPath, "photo2.jpg")
+	_ = appendUploadLog(logPath, "photo1.jpg", 5)
+	_ = appendUploadLog(logPath, "photo1.jpg", 5)
+	_ = appendUploadLog(logPath, "photo2.jpg", 5)
 
 	log, err := loadUploadLog(logPath)
 	if err != nil {
@@ -419,5 +420,33 @@ func TestUpload_CancelledAfterScanWithNothingToUpload(t *testing.T) {
 	}))
 	if _, err := c.Upload(ctx, t.TempDir(), 0, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("Upload() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestUpload_DailyLimitIsReported(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"newMediaItemResults":[{"status":{"message":"Success"}}]}`))
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	for _, name := range []string{"a.jpg", "b.jpg", "c.jpg"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := newTestGoogleClient()
+	c.apiBaseURL = server.URL
+	c.dailyLimit = 2
+	t.Setenv("PHOTO_COPY_TEST_MODE", "1")
+
+	result, err := c.Upload(context.Background(), dir, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Succeeded != 2 {
+		t.Errorf("succeeded = %d, want 2", result.Succeeded)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0].Message, "only 2 a day: 1.") {
+		t.Errorf("warnings = %v, want one about the file that was not uploaded", result.Warnings)
 	}
 }

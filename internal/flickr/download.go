@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,11 +17,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/briandeitte/photo-copy/internal/daterange"
 	"github.com/briandeitte/photo-copy/internal/jpegmeta"
 	"github.com/briandeitte/photo-copy/internal/mp4meta"
 	"github.com/briandeitte/photo-copy/internal/transfer"
+	"github.com/briandeitte/photo-copy/internal/xmp"
 )
 
 // photosResponse represents the Flickr getPhotos API response.
@@ -249,15 +252,6 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 				reducedCount++
 				c.log.Info("warning: original not available for %s, saved %s instead", photo.ID, size.Label)
 			}
-			if err := appendTransferLog(logPath, logEntry); err != nil {
-				c.log.Error("updating transfer log for %s: %v", filename, err)
-			}
-			if isReduced && reducedFile != filename {
-				if err := os.Remove(filepath.Join(outputDir, reducedFile)); err != nil && !os.IsNotExist(err) {
-					c.log.Error("removing reduced copy %s: %v", reducedFile, err)
-				}
-			}
-
 			info, statErr := os.Stat(filepath.Join(outputDir, filename))
 			if statErr != nil {
 				c.log.Error("stat after download for %s: %v", filename, statErr)
@@ -266,40 +260,30 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 				result.RecordSuccess(info.Size())
 			}
 
-			filePath := filepath.Join(outputDir, filename)
-
 			if !noMetadata {
-				if !photoDate.IsZero() {
-					if ext == ".mp4" || ext == ".mov" {
-						if err := mp4meta.SetCreationTime(filePath, photoDate); err != nil {
-							c.log.Error("setting MP4 metadata for %s: %v", filename, err)
-						}
-					}
-				}
-
-				// Embed title, description, and tags as XMP metadata.
-				meta := buildPhotoMeta(photo.Title, photo.Description.Content, photo.Tags, photoDate)
-				if !meta.IsEmpty() {
-					switch ext {
-					case ".jpg", ".jpeg":
-						if err := jpegmeta.SetMetadata(filePath, meta); err != nil {
-							c.log.Error("setting JPEG XMP metadata for %s: %v", filename, err)
-						}
-					case ".mp4", ".mov":
-						if err := mp4meta.SetXMPMetadata(filePath, meta); err != nil {
-							c.log.Error("setting MP4 XMP metadata for %s: %v", filename, err)
-						}
-					}
-				}
-
-				// Set filesystem timestamps last since temp-file-rename in both
-				// SetCreationTime and SetXMPMetadata resets mtime.
-				if !photoDate.IsZero() {
-					if err := os.Chtimes(filePath, photoDate, photoDate); err != nil {
-						c.log.Error("setting file time for %s: %v", filename, err)
-					}
-				} else {
+				if photoDate.IsZero() {
 					c.log.Info("no date available for %s, skipping date metadata", filename)
+				}
+				meta := buildPhotoMeta(photo.Title, photo.Description.Content, photo.Tags, photoDate)
+				// The upload date must not replace the date that a camera recorded.
+				dateIsApproximate := size.Original && resolvePhotoDate(photo.DateTaken, "").IsZero()
+				if err := applyMetadata(filepath.Join(outputDir, filename), meta, photoDate, dateIsApproximate); err != nil {
+					c.log.Error("setting metadata for %s: %v", filename, err)
+					result.Warnings = append(result.Warnings, transfer.ValidationWarning{
+						File:    filename,
+						Message: fmt.Sprintf("saved, but not all metadata was added: %v", err),
+					})
+				}
+			}
+
+			// Log the file last. If the run is stopped before this, the next one
+			// downloads the file again and nothing is missing from it.
+			if err := appendTransferLog(logPath, logEntry); err != nil {
+				c.log.Error("updating transfer log for %s: %v", filename, err)
+			}
+			if isReduced && reducedFile != filename {
+				if err := os.Remove(filepath.Join(outputDir, reducedFile)); err != nil && !os.IsNotExist(err) {
+					c.log.Error("removing reduced copy %s: %v", reducedFile, err)
 				}
 			}
 
@@ -347,6 +331,32 @@ func (c *Client) Download(ctx context.Context, outputDir string, limit int, noMe
 
 	result.Finish()
 	return result, nil
+}
+
+// applyMetadata writes metadata and dates into a downloaded file. An error means that
+// some of it is missing; the file is still good. If the date is approximate, it does
+// not replace one in the file.
+func applyMetadata(path string, meta xmp.Metadata, date time.Time, dateIsApproximate bool) error {
+	var errs []error
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg":
+		if !meta.IsEmpty() {
+			errs = append(errs, jpegmeta.SetMetadata(path, meta))
+		}
+	case ".mp4", ".mov":
+		if !date.IsZero() && (!dateIsApproximate || !mp4meta.HasCreationTime(path)) {
+			errs = append(errs, mp4meta.SetCreationTime(path, date))
+		}
+		if !meta.IsEmpty() {
+			errs = append(errs, mp4meta.SetXMPMetadata(path, meta))
+		}
+	}
+
+	// Last, because the steps above replace the file.
+	if !date.IsZero() {
+		errs = append(errs, os.Chtimes(path, date, date))
+	}
+	return errors.Join(errs...)
 }
 
 // estimateRemaining returns the number of files left to download/upload for
@@ -474,6 +484,9 @@ func (c *Client) downloadFile(ctx context.Context, fileURL, destPath string) (er
 	if resp.StatusCode != http.StatusOK {
 		return &HTTPStatusError{StatusCode: resp.StatusCode, URL: fileURL}
 	}
+	if err := checkIsMedia(resp, fileURL); err != nil {
+		return err
+	}
 
 	partPath := destPath + ".part"
 	f, err := os.Create(partPath)
@@ -486,14 +499,35 @@ func (c *Client) downloadFile(ctx context.Context, fileURL, destPath string) (er
 		}
 	}()
 
-	_, err = io.Copy(f, resp.Body)
+	n, err := io.Copy(f, resp.Body)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return err
 	}
+	if n == 0 {
+		return errors.New("Flickr sent an empty file") //nolint:staticcheck // proper noun
+	}
 	return os.Rename(partPath, destPath)
+}
+
+// checkIsMedia returns an error if a successful response is not a photo or video.
+// Saving it would mark the photo as done, so it would never be downloaded.
+func checkIsMedia(resp *http.Response, fileURL string) error {
+	// Flickr can redirect to a placeholder image that says the photo is unavailable.
+	if final := resp.Request.URL.Path; strings.Contains(final, "photo_unavailable") {
+		return &HTTPStatusError{StatusCode: http.StatusNotFound, URL: fileURL}
+	}
+	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		return nil //nolint:nilerr // a missing or odd type says nothing about the file
+	}
+	switch contentType {
+	case "text/html", "text/xml", "application/xml", "application/json":
+		return fmt.Errorf("Flickr sent a page of type %s instead of the file", contentType) //nolint:staticcheck // proper noun
+	}
+	return nil
 }
 
 // extensionFromURL extracts the file extension from a Flickr media URL.
