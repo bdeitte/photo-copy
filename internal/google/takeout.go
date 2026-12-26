@@ -163,11 +163,11 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 			return result, err
 		}
 
-		r, err := zip.OpenReader(g.zipPath)
+		r, err := index.openZip(g.zipPath)
 		if err != nil {
-			log.Error("opening zip %s: %v", g.zipPath, err)
+			log.Error("%v", err)
 			for _, me := range g.entries {
-				result.RecordError(me.entryName, fmt.Sprintf("opening zip: %v", err))
+				result.RecordError(me.entryName, err.Error())
 			}
 			continue
 		}
@@ -183,8 +183,9 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 		// needed for this group, so memory usage stays proportional to one
 		// zip's worth of entries rather than the entire export.
 		var jsonData map[zipEntry][]byte
+		var sidecarErrs map[string]error
 		if !noMetadata {
-			jsonData = readGroupSidecars(log, g.entries, g.zipPath, zipLookup)
+			jsonData, sidecarErrs = readGroupSidecars(log, index, g.entries, g.zipPath, zipLookup)
 		}
 
 		zipSkipped := 0
@@ -194,22 +195,7 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				return result, err
 			}
 
-			// The zip can have changed since it was scanned.
-			if me.fileIndex >= len(r.File) || r.File[me.fileIndex].Name != me.entryName {
-				result.RecordError(me.basename, "entry not found in zip")
-				estimator.Tick()
-				processed := result.Succeeded + result.Skipped + result.Failed
-				log.Error("[%d/%d] %sentry %s not found in zip %s", processed, result.Expected, estimator.Estimate(result.Expected-processed), me.entryName, g.zipPath)
-				continue
-			}
-			f := r.File[me.fileIndex]
-			if f.CRC32 != me.crc32 || f.UncompressedSize64 != me.size {
-				result.RecordError(me.basename, "the zip file changed during the import")
-				estimator.Tick()
-				processed := result.Succeeded + result.Skipped + result.Failed
-				log.Error("[%d/%d] %sentry %s changed in zip %s", processed, result.Expected, estimator.Estimate(result.Expected-processed), me.entryName, g.zipPath)
-				continue
-			}
+			f := r.File[me.fileIndex] // openZip checked that the entries are the same
 
 			// Determine destination path: album -> subdirectory, year -> flat.
 			// displayPath reflects the actual on-disk name and is used for
@@ -229,6 +215,16 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				log.Debug("skipping %s (already imported)", relPath)
 				result.RecordSkip(1)
 				zipSkipped++
+				continue
+			}
+
+			// Without its details, the photo would be logged as done with a wrong date.
+			if me.jsonEntry != nil && sidecarErrs[me.jsonEntry.zipPath] != nil {
+				err := sidecarErrs[me.jsonEntry.zipPath]
+				result.RecordError(me.entryName, fmt.Sprintf("reading its details: %v", err))
+				estimator.Tick()
+				processed := result.Succeeded + result.Skipped + result.Failed
+				log.Error("[%d/%d] %sreading details of %s: %v", processed, result.Expected, estimator.Estimate(result.Expected-processed), me.entryName, err)
 				continue
 			}
 
@@ -419,9 +415,10 @@ func applyTakeoutMetadata(log *logging.Logger, entry *mediaEntry, path string, j
 // Sidecars whose recorded zipPath matches currentZipPath are read directly from
 // zipLookup (the already-open zip). Sidecars in other zips are opened on demand.
 // Results are keyed by zip and entry name because zip parts can hold different
-// sidecars under the same name.
-func readGroupSidecars(log *logging.Logger, entries []*mediaEntry, currentZipPath string, zipLookup map[string]*zip.File) map[zipEntry][]byte {
-	jsonData := make(map[zipEntry][]byte)
+// sidecars under the same name. zipErrs has the zips that could not be used.
+func readGroupSidecars(log *logging.Logger, index *scanIndex, entries []*mediaEntry, currentZipPath string, zipLookup map[string]*zip.File) (jsonData map[zipEntry][]byte, zipErrs map[string]error) {
+	jsonData = make(map[zipEntry][]byte)
+	zipErrs = make(map[string]error)
 
 	// Separate sidecars into local (same zip, already open) and external.
 	externalByZip := make(map[string][]zipEntry)
@@ -451,9 +448,9 @@ func readGroupSidecars(log *logging.Logger, entries []*mediaEntry, currentZipPat
 
 	// Open each external zip, read the needed sidecars, then close.
 	for zp, refs := range externalByZip {
-		r, err := zip.OpenReader(zp)
+		r, err := index.openZip(zp)
 		if err != nil {
-			log.Error("opening zip for sidecars %s: %v", zp, err)
+			zipErrs[zp] = err
 			continue
 		}
 		lookup := make(map[string]*zip.File, len(r.File))
@@ -473,7 +470,7 @@ func readGroupSidecars(log *logging.Logger, entries []*mediaEntry, currentZipPat
 		_ = r.Close()
 	}
 
-	return jsonData
+	return jsonData, zipErrs
 }
 
 // readZipEntry reads the full contents of a zip file entry.

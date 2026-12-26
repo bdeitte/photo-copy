@@ -3,6 +3,7 @@ package google
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -203,6 +204,34 @@ type zipEntry struct {
 type scanIndex struct {
 	media   []*mediaEntry
 	outside map[string]int // photos and videos outside "Google Photos", by folder
+	zips    map[string]zipID
+}
+
+// zipID identifies the contents of a zip file.
+type zipID [sha256.Size]byte
+
+// identifyZip combines the name, size and checksum of every entry. Those change if any
+// of the contents do, even if the size and date of the zip file stay the same.
+func identifyZip(r *zip.ReadCloser) zipID {
+	h := sha256.New()
+	for _, f := range r.File {
+		_, _ = fmt.Fprintf(h, "%q %d %08x\n", f.Name, f.UncompressedSize64, f.CRC32) // a hash cannot fail
+	}
+	return zipID(h.Sum(nil))
+}
+
+// openZip opens a zip file that was scanned. It returns an error if the contents have
+// changed since then.
+func (s *scanIndex) openZip(path string) (*zip.ReadCloser, error) {
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening zip %s: %w", path, err)
+	}
+	if identifyZip(r) != s.zips[path] {
+		_ = r.Close()
+		return nil, fmt.Errorf("%s changed during the import, so run the import again", path)
+	}
+	return r, nil
 }
 
 // folderContents groups media and JSON entries found in a single folder.
@@ -226,14 +255,17 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 	// The same folder can appear in multiple zip parts.
 	allFolders := make(map[string]*folderContents)
 	outside := make(map[string]int)
+	zips := make(map[string]zipID)
 
 	for _, zipPath := range zipPaths {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := scanOneZip(zipPath, allFolders, outside); err != nil {
+		id, err := scanOneZip(zipPath, allFolders, outside)
+		if err != nil {
 			return nil, err
 		}
+		zips[zipPath] = id
 	}
 
 	// Match JSON sidecars to media within each folder (across all zips).
@@ -267,7 +299,7 @@ func scanZips(ctx context.Context, zipPaths []string) (*scanIndex, error) {
 		}
 	}
 
-	return &scanIndex{media: allMedia, outside: outside}, nil
+	return &scanIndex{media: allMedia, outside: outside, zips: zips}, nil
 }
 
 // assignSidecars matches the JSON sidecars in a folder to its media entries.
@@ -314,10 +346,10 @@ func pickSidecar(candidates []*zipEntry, zipPath string) *zipEntry {
 // scanOneZip scans a single zip file and adds its media and JSON entries to
 // allFolders, grouped by folder name. The same folder may span multiple zips. It
 // counts media in other places in outside.
-func scanOneZip(zipPath string, allFolders map[string]*folderContents, outside map[string]int) error {
+func scanOneZip(zipPath string, allFolders map[string]*folderContents, outside map[string]int) (zipID, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return fmt.Errorf("open zip %s: %w", zipPath, err)
+		return zipID{}, fmt.Errorf("open zip %s: %w", zipPath, err)
 	}
 	defer func() { _ = r.Close() }()
 
@@ -384,7 +416,7 @@ func scanOneZip(zipPath string, allFolders map[string]*folderContents, outside m
 		fc.mediaEntries = append(fc.mediaEntries, entry)
 	}
 
-	return nil
+	return identifyZip(r), nil
 }
 
 // topFolder returns the folder of a zip entry that corresponds to one Google

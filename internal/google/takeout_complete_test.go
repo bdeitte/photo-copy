@@ -283,3 +283,46 @@ func TestImportTakeout_ZipReplacedDuringImport(t *testing.T) {
 	importAll(t, takeoutDir, outputDir)
 	assertContents(t, filepath.Join(outputDir, "Trip"), "a original", "b original")
 }
+
+func TestImportTakeout_AnyChangeToZipDuringImport(t *testing.T) {
+	const dir = "Google Photos/Trip/"
+	photo := zipFile{dir + "b.png", "b"}
+	sidecar := zipFile{dir + "b.png.json", `{"photoTakenTime":{"timestamp":"1500000000"}}`}
+	newSidecar := zipFile{dir + "b.png.json", `{"photoTakenTime":{"timestamp":"1600000000"}}`}
+	extra := zipFile{dir + "new.png", "new"}
+
+	tests := map[string]struct {
+		zipName       string // the zip that is replaced
+		before, after []zipFile
+		other         []zipFile // contents of b.zip if another zip is replaced
+		want          []string  // contents after a second import
+	}{
+		"photo added":                  {"b.zip", []zipFile{photo}, []zipFile{photo, extra}, nil, []string{"a", "b", "new"}},
+		"sidecar changed":              {"b.zip", []zipFile{photo, sidecar}, []zipFile{photo, newSidecar}, nil, []string{"a", "b"}},
+		"sidecar in other zip changed": {"c.zip", []zipFile{sidecar}, []zipFile{newSidecar}, []zipFile{photo}, []string{"a", "b"}},
+		"sidecar in other zip lost":    {"c.zip", []zipFile{sidecar}, []zipFile{}, []zipFile{photo}, []string{"a", "b"}},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			takeoutDir, outputDir := t.TempDir(), t.TempDir()
+			writeZip(t, filepath.Join(takeoutDir, "a.zip"), zipFile{dir + "a.png", "a"})
+			if tt.other != nil {
+				writeZip(t, filepath.Join(takeoutDir, "b.zip"), tt.other...)
+			}
+			replaced := filepath.Join(takeoutDir, tt.zipName)
+			writeZip(t, replaced, tt.before...)
+
+			result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, false, withAfterExtract(func() {
+				writeZip(t, replaced, tt.after...)
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Succeeded != 1 || result.Failed != 1 {
+				t.Errorf("succeeded=%d failed=%d, want 1 and 1: %v", result.Succeeded, result.Failed, result.Errors)
+			}
+			importAll(t, takeoutDir, outputDir)
+			assertContents(t, filepath.Join(outputDir, "Trip"), tt.want...)
+		})
+	}
+}
