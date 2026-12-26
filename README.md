@@ -123,7 +123,7 @@ Download via Google Takeout:
 
 **Google Takeout details:**
 - **Album preservation** — Files in album folders are extracted into subdirectories (e.g., `Trip to Paris/photo.jpg`). Files in year folders (`Photos from 2022`) go to the output root.
-- **Complete exports only** — Put all zip parts of an export in one directory. The summary warns about a missing part, `.tgz` files, and photos outside the `Google Photos` folder. Exports in other languages can use another folder name, which is not supported.
+- **Complete exports only** — Put all zip parts of an export in one directory, and check that you have as many parts as Google lists for the export. The summary warns about a part that is missing before one that is present, but it cannot tell that the last parts are missing. It also warns about `.tgz` files and photos outside the `Google Photos` folder. Exports in other languages can use another folder name, which is not supported.
 - **Deduplication** — Photos in both an album folder and a year folder are extracted once (album copy kept) if the name and contents are the same. Photos in multiple albums are kept in all.
 - **Metadata embedding** — Title, description, and creation date from JSON sidecar files are embedded as XMP metadata into JPEG and MP4/MOV files. File system timestamps are set from the photo's taken date.
 - **`--no-metadata`** — Leave extracted files unmodified: skip XMP embedding, container timestamp updates, and filesystem timestamp restoration.
@@ -235,7 +235,7 @@ Download and upload:
 All transfers are resumable — re-running the same command picks up where it left off:
 
 - **Flickr downloads** — A `transfer.log` in the output directory tracks downloaded files. Already-downloaded files are skipped. If Flickr does not provide the original, the largest available size is saved, marked `reduced` in the log and reported in the summary. Later runs check these files again and replace them if the original becomes available. A still image saved in place of a video is also replaced if any version of the video becomes available, and a reduced file that is missing from the directory is downloaded again.
-- **Google Photos uploads** — An upload log tracks completed uploads by relative path and size. A file whose size changed since its upload is uploaded again.
+- **Google Photos uploads** — An upload log tracks completed uploads by relative path and contents. A file whose contents changed since its upload is uploaded again. Entries from earlier versions have only the path, so changes to those files are not noticed. To upload such a file again, remove its line from `.photo-copy-upload.log`.
 - **Google Takeout imports** — An import log tracks extracted files by folder, name and checksum.
 - **S3** — Handled by rclone, which compares source and destination and only transfers missing files. Changed files are reported as failed unless you use `--overwrite`.
 - **iCloud downloads** — Handled by icloudpd, which skips files already in the output directory. Files are saved in year/month/day folders.
@@ -254,7 +254,7 @@ Failed files are not marked as completed, so re-running retries them automatical
 ### Filtering options
 
 - `--date-range YYYY-MM-DD:YYYY-MM-DD` — Only process files in the date range. Either side can be omitted (e.g., `2020-01-01:` for 2020 onward).
-- `--limit N` — Only process the first N files. For iCloud downloads, this maps to icloudpd's `--recent` flag (N most recently uploaded).
+- `--limit N` — Only process the first N files. iCloud uploads can go slightly over the limit to keep the image and video of a Live Photo together. For iCloud downloads, this maps to icloudpd's `--recent` flag (N most recently uploaded).
 
 **Date sources by command:**
 - **Flickr download**: `date_taken` (preferred) or `date_upload` from the API.
@@ -276,7 +276,7 @@ Flickr and Google Takeout downloads preserve original dates and embed metadata.
 
 `--no-metadata` leaves downloaded files unmodified during Flickr and Google Takeout downloads — skips XMP embedding, container timestamp updates, and filesystem timestamp restoration.
 
-Existing metadata stays in the file. Title, description and tags from the service replace those fields, and everything else, such as ratings and panorama data, is kept. If the structure of a file or its metadata cannot be read, the file is saved unchanged and listed in the summary.
+Existing metadata stays in the file. Title, description and tags from the service replace those fields, and everything else, such as ratings and panorama data, is kept. If some metadata cannot be added, for example because the structure of the file or its existing metadata cannot be read, the photo or video itself is still complete, and the summary lists the file. Other changes, such as the date of a video, can still have been made.
 
 ### Supported file types
 
