@@ -15,7 +15,7 @@ import (
 )
 
 // testImageData is fake image content used across tests.
-var testImageData = []byte("fake-jpeg-data-for-testing")
+var testImageData = []byte("\x00fake-jpeg-data-for-testing") // binary, unlike an error page
 
 // setupFlickrConfig writes a test Flickr config to the given dir.
 func setupFlickrConfig(t *testing.T, configDir string) {

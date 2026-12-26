@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -484,7 +483,12 @@ func (c *Client) downloadFile(ctx context.Context, fileURL, destPath string) (er
 	if resp.StatusCode != http.StatusOK {
 		return &HTTPStatusError{StatusCode: resp.StatusCode, URL: fileURL}
 	}
-	if err := checkIsMedia(resp, fileURL); err != nil {
+	body := bufio.NewReader(resp.Body)
+	start, err := body.Peek(512)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if err := checkIsMedia(resp, start, fileURL); err != nil {
 		return err
 	}
 
@@ -499,7 +503,7 @@ func (c *Client) downloadFile(ctx context.Context, fileURL, destPath string) (er
 		}
 	}()
 
-	n, err := io.Copy(f, resp.Body)
+	n, err := io.Copy(f, body)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -512,20 +516,17 @@ func (c *Client) downloadFile(ctx context.Context, fileURL, destPath string) (er
 	return os.Rename(partPath, destPath)
 }
 
-// checkIsMedia returns an error if a successful response is not a photo or video.
+// checkIsMedia returns an error if a successful response is not a photo or video. start
+// is the beginning of the body.
 // Saving it would mark the photo as done, so it would never be downloaded.
-func checkIsMedia(resp *http.Response, fileURL string) error {
+func checkIsMedia(resp *http.Response, start []byte, fileURL string) error {
 	// Flickr can redirect to a placeholder image that says the photo is unavailable.
 	if final := resp.Request.URL.Path; strings.Contains(final, "photo_unavailable") {
 		return &HTTPStatusError{StatusCode: http.StatusNotFound, URL: fileURL}
 	}
-	contentType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil {
-		return nil //nolint:nilerr // a missing or odd type says nothing about the file
-	}
-	switch contentType {
-	case "text/html", "text/xml", "application/xml", "application/json":
-		return fmt.Errorf("Flickr sent a page of type %s instead of the file", contentType) //nolint:staticcheck // proper noun
+	// The header can be missing or wrong. Photos and videos are never plain text.
+	if detected := http.DetectContentType(start); len(start) > 0 && strings.HasPrefix(detected, "text/") {
+		return fmt.Errorf("Flickr sent text instead of the file: %.100q", start) //nolint:staticcheck // proper noun
 	}
 	return nil
 }

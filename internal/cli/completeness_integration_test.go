@@ -111,6 +111,13 @@ func TestUploads_DateRangeCountsAddUp(t *testing.T) {
 		}
 		assertContainsAll(t, stderr, "files: 1 succeeded, 1 skipped", "status: OK")
 	}
+
+	// Now one photo is uploaded, and the other is still outside the range.
+	err, stderr := executeCmdCapture(t, "google", "upload", "--date-range", "2021-01-01:2023-12-31", inputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContainsAll(t, stderr, "files: 0 succeeded, 2 skipped", "status: OK")
 }
 
 func TestFlickrDownload_RejectsWhatIsNotThePhoto(t *testing.T) {
@@ -122,8 +129,13 @@ func TestFlickrDownload_RejectsWhatIsNotThePhoto(t *testing.T) {
 		"error page": {func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = w.Write([]byte("<html>Bad, bad panda</html>"))
-		}, "a page of type text/html"},
-		"empty file": {mockserver.RespondStatus(200), "empty file"},
+		}, "text instead of the file"},
+		"error page without a type": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()["Content-Type"] = nil
+			_, _ = w.Write([]byte("<html>Bad, bad panda</html>"))
+		}, "text instead of the file"},
+		"plain text error": {mockserver.RespondBytes(200, []byte("Service unavailable")), "text instead of the file"},
+		"empty file":       {mockserver.RespondStatus(200), "empty file"},
 		"placeholder": {func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasSuffix(r.URL.Path, "photo_unavailable.png") {
 				_, _ = w.Write(testImageData)
@@ -153,7 +165,7 @@ func TestFlickrDownload_RejectsWhatIsNotThePhoto(t *testing.T) {
 func TestFlickrDownload_ReportsMissingMetadata(t *testing.T) {
 	outputDir := t.TempDir()
 	startFlickrDownload(t, []map[string]string{{"id": "1", "secret": "a", "server": "1", "title": "T"}},
-		mockserver.RespondBytes(200, []byte("not really a JPEG")))
+		mockserver.RespondBytes(200, []byte("\x00not really a JPEG")))
 	if err := executeCmd(t, "flickr", "download", outputDir); err != nil {
 		t.Fatal(err)
 	}
@@ -240,8 +252,9 @@ func TestGoogleUpload_UploadsChangedFileAgain(t *testing.T) {
 	t.Setenv("PHOTO_COPY_GOOGLE_API_URL", mock.BaseURL)
 	t.Setenv("PHOTO_COPY_GOOGLE_TOKEN", "skip")
 
-	// The second run has nothing to do. For the third, another photo took the name.
-	for _, content := range []string{"first photo", "first photo", "another photo"} {
+	// The second run has nothing to do, although the file was written again. For the
+	// third, another photo of the same size took the name.
+	for _, content := range []string{"first photo", "first photo", "other photo"} {
 		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -260,7 +273,7 @@ func TestGoogleUpload_UploadsChangedFileAgain(t *testing.T) {
 			t.Errorf("request sets a description: %s", r.Body)
 		}
 	}
-	if want := []string{"first photo", "another photo"}; !slices.Equal(uploads, want) {
+	if want := []string{"first photo", "other photo"}; !slices.Equal(uploads, want) {
 		t.Errorf("uploaded %q, want %q", uploads, want)
 	}
 }

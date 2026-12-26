@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -82,13 +84,13 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	var toUpload []string
 	alreadyUploaded := 0
 	for _, f := range files {
-		size, ok := uploaded[f]
-		if ok && size != unknownSize {
-			info, err := os.Stat(filepath.Join(inputDir, f))
-			if err != nil || info.Size() != size {
-				c.log.Info("%s changed after it was uploaded, uploading it again", f)
-				ok = false
-			}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		logged, ok := uploaded[f]
+		if ok && !logged.matches(ctx, filepath.Join(inputDir, f)) {
+			c.log.Info("%s changed after it was uploaded, uploading it again", f)
+			ok = false
 		}
 		if ok {
 			alreadyUploaded++
@@ -185,7 +187,7 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		c.log.Info("[%d/%d] %suploading %s%s", i+1, len(toUpload), estimator.Estimate(len(toUpload)-(i+1)), relPath, dateStr)
 		c.log.Debug("reading file: %s", fullPath)
 
-		uploadToken, size, err := c.uploadBytes(ctx, fullPath, filename)
+		uploadToken, file, err := c.uploadBytes(ctx, fullPath, filename)
 		if err != nil {
 			if ctx.Err() != nil {
 				result.Finish()
@@ -217,10 +219,10 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 			continue
 		}
 
-		if err := appendUploadLog(logPath, relPath, size); err != nil {
+		if err := appendUploadLog(logPath, relPath, file); err != nil {
 			c.log.Error("failed to update upload log: %v", err)
 		}
-		result.RecordSuccess(size)
+		result.RecordSuccess(file.size)
 		c.log.Debug("successfully uploaded %s", relPath)
 		estimator.Tick()
 	}
@@ -229,12 +231,17 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	return result, nil
 }
 
-// uploadBytes uploads raw file bytes and returns an upload token and the number of
-// bytes.
-func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (token string, size int64, err error) {
+// uploadBytes uploads raw file bytes and returns an upload token and what was
+// uploaded.
+func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (token string, file uploadedFile, err error) {
+	// Read this first. If the file changes in between, the next run notices.
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return "", uploadedFile{}, fmt.Errorf("reading file: %w", err)
+	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return "", 0, fmt.Errorf("reading file: %w", err)
+		return "", uploadedFile{}, fmt.Errorf("reading file: %w", err)
 	}
 
 	resp, err := c.retryableDo(ctx, func() (*http.Request, error) {
@@ -248,21 +255,26 @@ func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (to
 		return req, nil
 	})
 	if err != nil {
-		return "", 0, fmt.Errorf("upload request failed: %w", err)
+		return "", uploadedFile{}, fmt.Errorf("upload request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", 0, fmt.Errorf("reading response: %w", err)
+		return "", uploadedFile{}, fmt.Errorf("reading response: %w", err)
 	}
 	c.log.Debug("upload response body: %s", string(body))
 
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(body))
+		return "", uploadedFile{}, fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
-	return string(body), int64(len(data)), nil
+	file = uploadedFile{
+		size:    int64(len(data)),
+		modTime: info.ModTime().UnixNano(),
+		sha256:  fmt.Sprintf("%x", sha256.Sum256(data)),
+	}
+	return string(body), file, nil
 }
 
 // createMediaItem creates a media item in Google Photos from an upload token. It sets
@@ -342,13 +354,45 @@ func checkMediaItemCreated(body []byte) error {
 	return nil
 }
 
-// unknownSize is the size of files that an earlier version logged without one.
-const unknownSize = -1
+// uploadedFile identifies the contents of an uploaded file. It is empty for files that
+// an earlier version logged by path only.
+type uploadedFile struct {
+	size    int64
+	modTime int64 // Unix time in nanoseconds
+	sha256  string
+}
 
-// loadUploadLog reads the upload log and returns the size of each uploaded file by
-// its relative path.
-func loadUploadLog(path string) (map[string]int64, error) {
-	result := make(map[string]int64)
+// matches reports whether the file at path still has the contents that were uploaded.
+// It reads the file only if the size is the same and the modification time is not.
+func (u uploadedFile) matches(ctx context.Context, path string) bool {
+	if u.sha256 == "" {
+		return true
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() != u.size {
+		return false
+	}
+	if info.ModTime().UnixNano() == u.modTime {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	hash := sha256.New()
+	if _, err := copyWithContext(ctx, hash, f); err != nil {
+		return false
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)) == u.sha256
+}
+
+// uploadLogRe matches an upload log line: path, size, modification time and SHA-256.
+var uploadLogRe = regexp.MustCompile(`^(.*)\t(\d+)\t(-?\d+)\t([0-9a-f]{64})$`)
+
+// loadUploadLog reads the upload log and returns the uploaded files by relative path.
+func loadUploadLog(path string) (map[string]uploadedFile, error) {
+	result := make(map[string]uploadedFile)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -362,23 +406,27 @@ func loadUploadLog(path string) (map[string]int64, error) {
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.TrimSpace(line) == "" {
+		m := uploadLogRe.FindStringSubmatch(line)
+		if m == nil {
+			// Earlier versions logged only the path.
+			if line = strings.TrimSpace(line); line != "" {
+				result[line] = uploadedFile{}
+			}
 			continue
 		}
-		name, size := line, int64(unknownSize)
-		if i := strings.LastIndexByte(line, '\t'); i >= 0 {
-			if n, err := strconv.ParseInt(line[i+1:], 10, 64); err == nil {
-				name, size = line[:i], n
-			}
+		size, sizeErr := strconv.ParseInt(m[2], 10, 64)
+		modTime, timeErr := strconv.ParseInt(m[3], 10, 64)
+		if err := errors.Join(sizeErr, timeErr); err != nil {
+			return nil, fmt.Errorf("reading upload log: %w", err)
 		}
-		result[name] = size
+		result[m[1]] = uploadedFile{size: size, modTime: modTime, sha256: m[4]}
 	}
 
 	return result, scanner.Err()
 }
 
 // appendUploadLog adds an uploaded file to the upload log.
-func appendUploadLog(path, filename string, size int64) (err error) {
+func appendUploadLog(path, filename string, file uploadedFile) (err error) {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return fmt.Errorf("opening upload log: %w", err)
@@ -389,6 +437,6 @@ func appendUploadLog(path, filename string, size int64) (err error) {
 		}
 	}()
 
-	_, err = fmt.Fprintf(f, "%s\t%d\n", filename, size)
+	_, err = fmt.Fprintf(f, "%s\t%d\t%d\t%s\n", filename, file.size, file.modTime, file.sha256)
 	return err
 }

@@ -28,6 +28,10 @@ type flickrSizesFixture struct {
 	downloaded []string // paths requested
 }
 
+// fakeMedia returns name as file contents that are not plain text, which the download
+// rejects. files removes the added byte.
+func fakeMedia(name string) []byte { return []byte("\x00" + name) }
+
 func newFlickrSizesFixture(t *testing.T) *flickrSizesFixture {
 	t.Helper()
 	f := &flickrSizesFixture{outputDir: t.TempDir()}
@@ -57,7 +61,7 @@ func newFlickrSizesFixture(t *testing.T) *flickrSizesFixture {
 				f.download(w, r)
 				return
 			}
-			_, _ = w.Write([]byte(name))
+			_, _ = w.Write(fakeMedia(name))
 		}).
 		Start()
 
@@ -104,7 +108,7 @@ func (f *flickrSizesFixture) files(t *testing.T) map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		files[e.Name()] = string(data)
+		files[e.Name()] = strings.TrimPrefix(string(data), "\x00")
 	}
 	return files
 }
@@ -175,7 +179,7 @@ func TestFlickrDownload_ReducedCopySurvivesFailedOriginal(t *testing.T) {
 		}, "failed:    0"},
 		{"cut off", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "1000")
-			_, _ = w.Write([]byte("partial"))
+			_, _ = w.Write(fakeMedia("partial"))
 		}, "failed:    1"},
 	}
 	for _, tt := range tests {
@@ -238,7 +242,7 @@ func TestFlickrDownload_StillImageIsReplacedByReducedVideo(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = w.Write([]byte(name))
+		_, _ = w.Write(fakeMedia(name))
 	}
 
 	f.run(t)

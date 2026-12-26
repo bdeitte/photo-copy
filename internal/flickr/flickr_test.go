@@ -708,7 +708,7 @@ func TestDownload_404FallbackToAlternativeSize(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 
 		case r.URL.Path == "/download/large.jpg":
-			_, _ = w.Write([]byte("fallback image data"))
+			_, _ = w.Write([]byte("\x00fallback image data"))
 
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -761,7 +761,7 @@ func TestDownload_Non404ErrorDoesNotFallback(t *testing.T) {
 
 		case r.URL.Path == "/download/large.jpg":
 			fallbackHits++
-			_, _ = w.Write([]byte("fallback data"))
+			_, _ = w.Write([]byte("\x00fallback data"))
 
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -873,7 +873,7 @@ func TestDownload_TransientXMLErrorIsRetried(t *testing.T) {
 
 		default:
 			if r.URL.Path == "/download/original.jpg" {
-				_, _ = w.Write([]byte("image data"))
+				_, _ = w.Write([]byte("\x00image data"))
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)

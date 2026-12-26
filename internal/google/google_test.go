@@ -30,14 +30,16 @@ func TestLoadUploadLog_Empty(t *testing.T) {
 	}
 }
 
+var testUploadedFile = uploadedFile{size: 5, modTime: -1, sha256: strings.Repeat("0a", 32)}
+
 func TestUploadLog_SaveAndLoad(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "upload.log")
 
-	if err := appendUploadLog(logPath, "photo1.jpg", 5); err != nil {
+	if err := appendUploadLog(logPath, "photo1.jpg", testUploadedFile); err != nil {
 		t.Fatalf("append failed: %v", err)
 	}
-	if err := appendUploadLog(logPath, "photo2.jpg", 5); err != nil {
+	if err := appendUploadLog(logPath, "photo2.jpg", testUploadedFile); err != nil {
 		t.Fatalf("append failed: %v", err)
 	}
 
@@ -46,7 +48,7 @@ func TestUploadLog_SaveAndLoad(t *testing.T) {
 		t.Fatalf("load failed: %v", err)
 	}
 
-	if log["photo1.jpg"] != 5 || log["photo2.jpg"] != 5 {
+	if log["photo1.jpg"] != testUploadedFile || log["photo2.jpg"] != testUploadedFile {
 		t.Fatalf("expected both photos in log, got: %v", log)
 	}
 }
@@ -195,9 +197,9 @@ func TestUploadLog_Deduplication(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "upload.log")
 
-	_ = appendUploadLog(logPath, "photo1.jpg", 5)
-	_ = appendUploadLog(logPath, "photo1.jpg", 5)
-	_ = appendUploadLog(logPath, "photo2.jpg", 5)
+	_ = appendUploadLog(logPath, "photo1.jpg", testUploadedFile)
+	_ = appendUploadLog(logPath, "photo1.jpg", testUploadedFile)
+	_ = appendUploadLog(logPath, "photo2.jpg", testUploadedFile)
 
 	log, err := loadUploadLog(logPath)
 	if err != nil {
