@@ -210,12 +210,13 @@ type scanIndex struct {
 // zipID identifies the contents of a zip file.
 type zipID [sha256.Size]byte
 
-// identifyZip combines the name, size and checksum of every entry. Those change if any
-// of the contents do, even if the size and date of the zip file stay the same.
+// identifyZip combines the name, size, checksum and date of every entry, which is all
+// that the import uses. The size and date of the zip file itself can stay the same when
+// the contents change.
 func identifyZip(r *zip.ReadCloser) zipID {
 	h := sha256.New()
 	for _, f := range r.File {
-		_, _ = fmt.Fprintf(h, "%q %d %08x\n", f.Name, f.UncompressedSize64, f.CRC32) // a hash cannot fail
+		_, _ = fmt.Fprintf(h, "%q %d %08x %d\n", f.Name, f.UncompressedSize64, f.CRC32, f.Modified.UnixNano()) // a hash cannot fail
 	}
 	return zipID(h.Sum(nil))
 }

@@ -350,6 +350,25 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 		_ = r.Close()
 	}
 
+	// A zip can also change after its last use, or without being used at all, and then
+	// have new details for photos that are already logged as done.
+	var changed []string
+	for _, zipPath := range zipFiles {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		r, err := index.openZip(zipPath)
+		if err != nil {
+			changed = append(changed, filepath.Base(zipPath))
+			continue
+		}
+		_ = r.Close()
+	}
+	if len(changed) > 0 {
+		result.AddWarnings(fmt.Sprintf("zip files changed or became unreadable during the import: %s. Run the import again to get new photos. "+
+			"Photos that are already imported keep the dates and details they have now; to get new ones, import into an empty directory", strings.Join(changed, ", ")))
+	}
+
 	if missingSidecars > 0 {
 		result.Warnings = append(result.Warnings, transfer.ValidationWarning{
 			Message: fmt.Sprintf("%d files had no matching metadata in the Takeout export, so their dates and titles were not set (use --debug to list them)", missingSidecars),

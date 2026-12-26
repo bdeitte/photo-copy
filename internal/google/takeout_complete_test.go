@@ -2,6 +2,7 @@ package google
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/briandeitte/photo-copy/internal/transfer"
 )
@@ -324,5 +326,79 @@ func TestImportTakeout_AnyChangeToZipDuringImport(t *testing.T) {
 			importAll(t, takeoutDir, outputDir)
 			assertContents(t, filepath.Join(outputDir, "Trip"), tt.want...)
 		})
+	}
+}
+
+func TestImportTakeout_WarnsAboutZipChangedAfterItsUse(t *testing.T) {
+	const dir = "Google Photos/Trip/"
+	details := zipFile{dir + "b.png.json", `{"photoTakenTime":{"timestamp":"1500000000"}}`}
+	tests := map[string]struct {
+		zipName string
+		before  []zipFile
+	}{
+		// The first photo comes from the zip that is replaced, and so does the second.
+		"zip in use": {"a.zip", []zipFile{{dir + "a.png", "a"}, {dir + "b.png", "b"}}},
+		// Nothing in this zip was needed, so it is not opened after the scan.
+		"zip not in use": {"c.zip", nil},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			takeoutDir, outputDir := t.TempDir(), t.TempDir()
+			writeZip(t, filepath.Join(takeoutDir, "a.zip"), zipFile{dir + "a.png", "a"}, zipFile{dir + "b.png", "b"})
+			replaced := filepath.Join(takeoutDir, tt.zipName)
+			writeZip(t, replaced, tt.before...)
+
+			result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, false, withAfterExtract(func() {
+				// Renaming keeps the old file readable for whoever has it open.
+				newZip := filepath.Join(t.TempDir(), "new.zip")
+				writeZip(t, newZip, append([]zipFile{details}, tt.before...)...)
+				if err := os.Rename(newZip, replaced); err != nil {
+					t.Fatal(err)
+				}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Succeeded != 2 {
+				t.Errorf("succeeded = %d, want 2: %v", result.Succeeded, result.Errors)
+			}
+			assertWarning(t, result, "during the import: "+tt.zipName)
+		})
+	}
+
+	t.Run("no change", func(t *testing.T) {
+		takeoutDir := t.TempDir()
+		writeZip(t, filepath.Join(takeoutDir, "a.zip"), zipFile{dir + "b.png", "b"}, details)
+		if result := importAll(t, takeoutDir, t.TempDir()); len(result.Warnings) != 0 {
+			t.Errorf("warnings = %v, want none", result.Warnings)
+		}
+	})
+}
+
+func TestImportTakeout_ZipDateChangedDuringImport(t *testing.T) {
+	takeoutDir, outputDir := t.TempDir(), t.TempDir()
+	// The date of the entry is the date of a photo without other details.
+	write := func(date time.Time) {
+		var buf bytes.Buffer
+		w := zip.NewWriter(&buf)
+		entry, err := w.CreateHeader(&zip.FileHeader{Name: "Google Photos/Trip/b.png", Modified: date})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = entry.Write([]byte("b"))
+		if err := errors.Join(err, w.Close(), os.WriteFile(filepath.Join(takeoutDir, "b.zip"), buf.Bytes(), 0644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeZip(t, filepath.Join(takeoutDir, "a.zip"), zipFile{"Google Photos/Trip/a.png", "a"})
+	write(time.Date(2020, 1, 2, 3, 4, 6, 0, time.UTC))
+	result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, false, withAfterExtract(func() {
+		write(time.Date(2021, 1, 2, 3, 4, 6, 0, time.UTC))
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Succeeded != 1 || result.Failed != 1 {
+		t.Errorf("succeeded=%d failed=%d, want 1 and 1", result.Succeeded, result.Failed)
 	}
 }
