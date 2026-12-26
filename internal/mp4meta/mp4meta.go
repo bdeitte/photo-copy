@@ -2,20 +2,22 @@
 package mp4meta
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"time"
 
-	gomp4 "github.com/abema/go-mp4"
 	"github.com/briandeitte/photo-copy/internal/xmp"
 )
 
 // xmpUUID is the UUID identifying an XMP metadata box in an MP4/MOV container.
 var xmpUUID = []byte{0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC}
-
 
 // buildUUIDBox builds a UUID box containing the given payload with the XMP UUID.
 func buildUUIDBox(payload []byte) []byte {
@@ -28,130 +30,211 @@ func buildUUIDBox(payload []byte) []byte {
 	return box
 }
 
-// insertOrReplaceUUIDBox walks the top-level MP4 boxes in data, skipping any
-// existing XMP UUID box, and appends a new one at the end of the file.
-//
-// The UUID box is always appended at EOF rather than inserted after moov to
-// avoid shifting the mdat box. Inserting between moov and mdat would break
-// the absolute byte offsets in stco/co64 sample tables, corrupting playback.
-func insertOrReplaceUUIDBox(data []byte, xmpPayload []byte) ([]byte, error) {
-	out := make([]byte, 0, len(data)+8+16+len(xmpPayload))
-	pos := 0
-
-	for pos+8 <= len(data) {
-		boxSize := int(binary.BigEndian.Uint32(data[pos : pos+4]))
-		boxType := string(data[pos+4 : pos+8])
-
-		headerSize := 8
-		switch boxSize {
-		case 0:
-			// Extends to EOF.
-			boxSize = len(data) - pos
-		case 1:
-			// 64-bit extended size.
-			if pos+16 > len(data) {
-				// Malformed: copy remaining and stop.
-				out = append(out, data[pos:]...)
-				out = append(out, buildUUIDBox(xmpPayload)...)
-				return out, nil
-			}
-			extSize := binary.BigEndian.Uint64(data[pos+8 : pos+16])
-			if extSize > uint64(len(data)) {
-				// Invalid: copy remaining and stop.
-				out = append(out, data[pos:]...)
-				out = append(out, buildUUIDBox(xmpPayload)...)
-				return out, nil
-			}
-			boxSize = int(extSize)
-			headerSize = 16
-		}
-
-		if boxSize < headerSize || pos+boxSize > len(data) {
-			// Malformed box: copy remaining and stop.
-			out = append(out, data[pos:]...)
-			break
-		}
-
-		// Skip existing XMP UUID box.
-		if boxType == "uuid" && pos+headerSize+16 <= pos+boxSize {
-			if string(data[pos+headerSize:pos+headerSize+16]) == string(xmpUUID) {
-				pos += boxSize
-				continue
-			}
-		}
-
-		// Copy this box through.
-		out = append(out, data[pos:pos+boxSize]...)
-		pos += boxSize
-	}
-
-	// Always append UUID box at EOF to avoid shifting mdat.
-	out = append(out, buildUUIDBox(xmpPayload)...)
-	return out, nil
+// box is the position of one MP4 box in a file.
+type box struct {
+	boxType string
+	start   int64 // offset of the header
+	payload int64 // offset of the contents
+	end     int64
+	toEOF   bool // the header has no size because the box runs to the end of the file
 }
 
-// SetXMPMetadata writes XMP metadata into an MP4/MOV file as a UUID box.
-// It inserts or replaces any existing XMP UUID box. The original file is only
-// replaced on success; permissions are preserved.
-func SetXMPMetadata(filePath string, meta xmp.Metadata) error {
-	info, err := os.Stat(filePath)
+// readBoxes lists the boxes between start and end. It returns the boxes found
+// before any malformed one along with the error.
+func readBoxes(r io.ReaderAt, start, end int64) ([]box, error) {
+	var boxes []box
+	for pos := start; pos < end; {
+		var header [16]byte
+		if end-pos < 8 {
+			return boxes, fmt.Errorf("%d unexpected bytes at offset %d", end-pos, pos)
+		}
+		if _, err := r.ReadAt(header[:8], pos); err != nil {
+			return boxes, fmt.Errorf("reading box header: %w", err)
+		}
+		b := box{boxType: string(header[4:8]), start: pos, payload: pos + 8}
+		size := uint64(binary.BigEndian.Uint32(header[:4]))
+		switch size {
+		case 0:
+			b.toEOF = true
+			size = uint64(end - pos)
+		case 1: // 64-bit size follows
+			if end-pos < 16 {
+				return boxes, fmt.Errorf("cut-off %q box at offset %d", b.boxType, pos)
+			}
+			if _, err := r.ReadAt(header[8:], pos+8); err != nil {
+				return boxes, fmt.Errorf("reading box header: %w", err)
+			}
+			b.payload = pos + 16
+			size = binary.BigEndian.Uint64(header[8:])
+		}
+		if size < uint64(b.payload-pos) || size > uint64(end-pos) {
+			return boxes, fmt.Errorf("%q box at offset %d has invalid size %d", b.boxType, pos, size)
+		}
+		b.end = pos + int64(size)
+		boxes = append(boxes, b)
+		pos = b.end
+	}
+	return boxes, nil
+}
+
+// patch replaces bytes at an offset without moving anything after them.
+type patch struct {
+	offset int64
+	data   []byte
+}
+
+// rewriteFile replaces filePath with a copy of its first size bytes, changed by
+// patches and followed by tail. The original is only replaced on success, and its
+// permissions are preserved. The video is streamed, since it can be many gigabytes.
+// It closes in.
+func rewriteFile(filePath string, in *os.File, size int64, patches []patch, tail []byte) (err error) {
+	info, err := in.Stat()
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", filePath, err)
 	}
-	perm := info.Mode().Perm()
 
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return fmt.Errorf("reading %s: %w", filePath, err)
-	}
-
-	if len(data) < 8 {
-		return fmt.Errorf("%s is too small to be a valid MP4 file", filePath)
-	}
-
-	// Basic validation: check for a known MP4 box type in the first box.
-	firstType := string(data[4:8])
-	validTypes := map[string]bool{"ftyp": true, "moov": true, "mdat": true, "free": true, "skip": true, "wide": true}
-	if !validTypes[firstType] {
-		return fmt.Errorf("%s does not appear to be a valid MP4 file (first box type: %q)", filePath, firstType)
-	}
-
-	xmpPayload := []byte(xmp.BuildDublinCorePacket(meta))
-
-	result, err := insertOrReplaceUUIDBox(data, xmpPayload)
-	if err != nil {
-		return fmt.Errorf("processing %s: %w", filePath, err)
-	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(filePath), "*.tmp")
+	out, err := os.CreateTemp(filepath.Dir(filePath), "*.tmp")
 	if err != nil {
 		return fmt.Errorf("creating temp file: %w", err)
 	}
-	tmpPath := tmp.Name()
+	tmpPath := out.Name()
+	defer func() {
+		if err != nil {
+			_ = out.Close() // may already be closed; the first error is the one to report
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	_, writeErr := tmp.Write(result)
-	closeErr := tmp.Close()
-
-	if writeErr != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("writing temp file: %w", writeErr)
+	if _, err := io.CopyN(out, io.NewSectionReader(in, 0, size), size); err != nil {
+		return fmt.Errorf("copying to temp file: %w", err)
 	}
-	if closeErr != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("closing temp file: %w", closeErr)
+	if _, err := out.Write(tail); err != nil {
+		return fmt.Errorf("writing temp file: %w", err)
 	}
-
-	if err := os.Chmod(tmpPath, perm); err != nil {
-		_ = os.Remove(tmpPath)
+	for _, p := range patches {
+		if _, err := out.WriteAt(p.data, p.offset); err != nil {
+			return fmt.Errorf("writing temp file: %w", err)
+		}
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("closing temp file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, info.Mode().Perm()); err != nil {
 		return fmt.Errorf("chmod temp file: %w", err)
 	}
-
+	// Windows cannot replace a file that is open.
+	if err := in.Close(); err != nil {
+		return fmt.Errorf("closing %s: %w", filePath, err)
+	}
 	if err := os.Rename(tmpPath, filePath); err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("renaming temp file: %w", err)
 	}
-
 	return nil
+}
+
+// openMP4 opens a file and returns its size. The caller must close the file.
+func openMP4(filePath string) (*os.File, int64, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("opening %s: %w", filePath, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("stat %s: %w", filePath, err)
+	}
+	return f, info.Size(), nil
+}
+
+// SetXMPMetadata writes XMP metadata into an MP4/MOV file as a UUID box. Existing
+// XMP metadata is kept and merged with meta; see xmp.MergePacket.
+//
+// The box goes at the end of the file, and an existing box elsewhere is blanked
+// out rather than removed. The sample tables hold absolute file offsets, so moving
+// the media data would make the video unplayable. A file whose structure is not
+// understood is left unchanged and an error is returned.
+func SetXMPMetadata(filePath string, meta xmp.Metadata) error {
+	in, size, err := openMP4(filePath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	boxes, err := readBoxes(in, 0, size)
+	if err != nil {
+		return fmt.Errorf("%s does not appear to be a valid MP4 file: %w", filePath, err)
+	}
+	if len(boxes) == 0 {
+		return fmt.Errorf("%s does not appear to be a valid MP4 file: it is empty", filePath)
+	}
+	switch boxes[0].boxType {
+	case "ftyp", "moov", "mdat", "free", "skip", "wide":
+	default:
+		return fmt.Errorf("%s does not appear to be a valid MP4 file (first box type: %q)", filePath, boxes[0].boxType)
+	}
+	last := boxes[len(boxes)-1]
+	if last.toEOF {
+		return fmt.Errorf("%s ends with a %q box of unknown size, so nothing can be added after it", filePath, last.boxType)
+	}
+
+	// A damaged movie header does not get metadata either.
+	if _, err := timePatches(in, 0, size, "", 0); err != nil {
+		return fmt.Errorf("%s was left unchanged: %w", filePath, err)
+	}
+
+	packet := xmp.BuildDublinCorePacket(meta)
+	merged := false
+	var patches []patch
+	for _, b := range boxes {
+		existing, err := readXMPBox(in, b)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", filePath, err)
+		}
+		if existing == nil {
+			continue
+		}
+		if merged {
+			return fmt.Errorf("%s was left unchanged: it has more than one XMP box", filePath)
+		}
+		merged = true
+		packet, err = xmp.MergePacket(string(existing), meta)
+		if err != nil {
+			return fmt.Errorf("%s was left unchanged: %w", filePath, err)
+		}
+		if b == last {
+			size = b.start
+		} else {
+			patches = append(patches, patch{offset: b.start + 4, data: []byte("free")})
+		}
+	}
+	return rewriteFile(filePath, in, size, patches, buildUUIDBox([]byte(packet)))
+}
+
+// maxXMPSize is far above any real XMP packet. It keeps a corrupt box size from
+// using up memory.
+const maxXMPSize = 64 << 20
+
+// readXMPBox returns the packet in b, or nil if b is not an XMP box.
+func readXMPBox(r io.ReaderAt, b box) ([]byte, error) {
+	if b.boxType != "uuid" || b.end-b.payload < int64(len(xmpUUID)) {
+		return nil, nil
+	}
+	id := make([]byte, len(xmpUUID))
+	if _, err := r.ReadAt(id, b.payload); err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(id, xmpUUID) {
+		return nil, nil
+	}
+	start := b.payload + int64(len(xmpUUID))
+	if b.end-start > maxXMPSize {
+		return nil, fmt.Errorf("XMP box of %d bytes is too large", b.end-start)
+	}
+	packet := make([]byte, b.end-start)
+	if _, err := r.ReadAt(packet, start); err != nil {
+		return nil, err
+	}
+	return packet, nil
 }
 
 // mp4Epoch is the offset in seconds between Unix epoch (1970-01-01) and
@@ -159,169 +242,107 @@ func SetXMPMetadata(filePath string, meta xmp.Metadata) error {
 const mp4Epoch = 2082844800
 
 // SetCreationTime sets the creation and modification timestamps in the
-// mvhd, tkhd, and mdhd boxes of an MP4 or MOV file. It writes to a temp
-// file and renames over the original on success.
+// mvhd, tkhd, and mdhd boxes of an MP4 or MOV file. No other byte of the file
+// changes. The original is only replaced on success.
 func SetCreationTime(filePath string, t time.Time) error {
 	mp4Seconds := t.Unix() + mp4Epoch
 	if mp4Seconds < 0 {
 		return fmt.Errorf("date %v is before MP4 epoch (1904-01-01)", t)
 	}
-	mp4Time := uint64(mp4Seconds)
 
-	info, err := os.Stat(filePath)
+	in, size, err := openMP4(filePath)
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", filePath, err)
-	}
-	perm := info.Mode().Perm()
-
-	in, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("opening %s: %w", filePath, err)
+		return err
 	}
 	defer func() { _ = in.Close() }()
 
-	out, err := os.CreateTemp(filepath.Dir(filePath), "*.tmp")
+	patches, err := timePatches(in, 0, size, "", uint64(mp4Seconds))
 	if err != nil {
-		return fmt.Errorf("creating temp file: %w", err)
-	}
-	tmpPath := out.Name()
-
-	w := gomp4.NewWriter(out)
-
-	_, err = gomp4.ReadBoxStructure(in, func(h *gomp4.ReadHandle) (any, error) {
-		switch h.BoxInfo.Type {
-		case gomp4.BoxTypeMoov(), gomp4.BoxTypeTrak(), gomp4.BoxTypeMdia():
-			_, err := w.StartBox(&h.BoxInfo)
-			if err != nil {
-				return nil, err
-			}
-			val, err := h.Expand()
-			if err != nil {
-				return nil, err
-			}
-			_, err = w.EndBox()
-			return val, err
-
-		case gomp4.BoxTypeMvhd():
-			return nil, rewriteMvhd(h, w, mp4Time)
-
-		case gomp4.BoxTypeTkhd():
-			return nil, rewriteTkhd(h, w, mp4Time)
-
-		case gomp4.BoxTypeMdhd():
-			return nil, rewriteMdhd(h, w, mp4Time)
-
-		default:
-			return nil, w.CopyBox(in, &h.BoxInfo)
-		}
-	})
-
-	closeErr := out.Close()
-
-	if err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("processing MP4: %w", err)
 	}
-	if closeErr != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("closing temp file: %w", closeErr)
+	if len(patches) == 0 {
+		return errors.New("processing MP4: no movie header found")
 	}
-
-	if err := os.Chmod(tmpPath, perm); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-
-	if renameErr := os.Rename(tmpPath, filePath); renameErr != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("renaming temp file: %w", renameErr)
-	}
-	return nil
+	return rewriteFile(filePath, in, size, patches, nil)
 }
 
-func rewriteMvhd(h *gomp4.ReadHandle, w *gomp4.Writer, mp4Time uint64) error {
-	box, _, err := h.ReadPayload()
-	if err != nil {
-		return err
-	}
-	mvhd := box.(*gomp4.Mvhd)
-
-	if mvhd.GetVersion() == 0 {
-		if mp4Time > math.MaxUint32 {
-			return fmt.Errorf("timestamp overflows version 0 mvhd (32-bit)")
+// timePatches returns the changes that set every timestamp between start and end,
+// which is inside a box of type parent.
+func timePatches(r io.ReaderAt, start, end int64, parent string, mp4Time uint64) ([]patch, error) {
+	boxes, err := readBoxes(r, start, end)
+	if parent != "" {
+		// QuickTime can end a container with zero bytes, which are not a box.
+		if n := len(boxes); n > 0 && boxes[n-1].toEOF {
+			err = fmt.Errorf("%q box in %q has no size", boxes[n-1].boxType, parent)
+			boxes = boxes[:n-1]
 		}
-		mvhd.CreationTimeV0 = uint32(mp4Time)
-		mvhd.ModificationTimeV0 = uint32(mp4Time)
-	} else {
-		mvhd.CreationTimeV1 = mp4Time
-		mvhd.ModificationTimeV1 = mp4Time
+		if n := len(boxes); n > 0 {
+			start = boxes[n-1].end
+		}
+		if err != nil && isZero(r, start, end) {
+			err = nil
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	bi, err := w.StartBox(&h.BoxInfo)
-	if err != nil {
-		return err
+	var patches []patch
+	for _, b := range boxes {
+		switch parent + "/" + b.boxType {
+		case "/moov", "moov/trak", "trak/mdia":
+			children, err := timePatches(r, b.payload, b.end, b.boxType, mp4Time)
+			if err != nil {
+				return nil, err
+			}
+			patches = append(patches, children...)
+		case "moov/mvhd", "trak/tkhd", "mdia/mdhd":
+			p, err := headerTimePatch(r, b, mp4Time)
+			if err != nil {
+				return nil, err
+			}
+			patches = append(patches, p)
+		}
 	}
-	if _, err := gomp4.Marshal(w, mvhd, bi.Context); err != nil {
-		return err
-	}
-	_, err = w.EndBox()
-	return err
+	return patches, nil
 }
 
-func rewriteTkhd(h *gomp4.ReadHandle, w *gomp4.Writer, mp4Time uint64) error {
-	box, _, err := h.ReadPayload()
-	if err != nil {
-		return err
-	}
-	tkhd := box.(*gomp4.Tkhd)
-
-	if tkhd.GetVersion() == 0 {
-		if mp4Time > math.MaxUint32 {
-			return fmt.Errorf("timestamp overflows version 0 tkhd (32-bit)")
+// isZero reports whether all bytes between start and end are zero.
+func isZero(r io.ReaderAt, start, end int64) bool {
+	br := bufio.NewReader(io.NewSectionReader(r, start, end-start))
+	for range end - start {
+		if b, err := br.ReadByte(); err != nil || b != 0 {
+			return false
 		}
-		tkhd.CreationTimeV0 = uint32(mp4Time)
-		tkhd.ModificationTimeV0 = uint32(mp4Time)
-	} else {
-		tkhd.CreationTimeV1 = mp4Time
-		tkhd.ModificationTimeV1 = mp4Time
 	}
-
-	bi, err := w.StartBox(&h.BoxInfo)
-	if err != nil {
-		return err
-	}
-	if _, err := gomp4.Marshal(w, tkhd, bi.Context); err != nil {
-		return err
-	}
-	_, err = w.EndBox()
-	return err
+	return true
 }
 
-func rewriteMdhd(h *gomp4.ReadHandle, w *gomp4.Writer, mp4Time uint64) error {
-	box, _, err := h.ReadPayload()
-	if err != nil {
-		return err
+// headerTimePatch sets the creation and modification times of a header box. The
+// mvhd, tkhd and mdhd boxes all start with the same fields: a version byte, three
+// flag bytes and the two times.
+func headerTimePatch(r io.ReaderAt, b box, mp4Time uint64) (patch, error) {
+	var version [1]byte
+	if _, err := r.ReadAt(version[:], b.payload); err != nil {
+		return patch{}, fmt.Errorf("reading %s: %w", b.boxType, err)
 	}
-	mdhd := box.(*gomp4.Mdhd)
-
-	if mdhd.GetVersion() == 0 {
+	var times []byte
+	switch version[0] {
+	case 0:
 		if mp4Time > math.MaxUint32 {
-			return fmt.Errorf("timestamp overflows version 0 mdhd (32-bit)")
+			return patch{}, fmt.Errorf("timestamp overflows version 0 %s (32-bit)", b.boxType)
 		}
-		mdhd.CreationTimeV0 = uint32(mp4Time)
-		mdhd.ModificationTimeV0 = uint32(mp4Time)
-	} else {
-		mdhd.CreationTimeV1 = mp4Time
-		mdhd.ModificationTimeV1 = mp4Time
+		times = binary.BigEndian.AppendUint32(times, uint32(mp4Time))
+		times = binary.BigEndian.AppendUint32(times, uint32(mp4Time))
+	case 1:
+		times = binary.BigEndian.AppendUint64(times, mp4Time)
+		times = binary.BigEndian.AppendUint64(times, mp4Time)
+	default:
+		return patch{}, fmt.Errorf("unknown %s version %d", b.boxType, version[0])
 	}
-
-	bi, err := w.StartBox(&h.BoxInfo)
-	if err != nil {
-		return err
+	offset := b.payload + 4
+	if offset+int64(len(times)) > b.end {
+		return patch{}, fmt.Errorf("%s box is too short", b.boxType)
 	}
-	if _, err := gomp4.Marshal(w, mdhd, bi.Context); err != nil {
-		return err
-	}
-	_, err = w.EndBox()
-	return err
+	return patch{offset: offset, data: times}, nil
 }

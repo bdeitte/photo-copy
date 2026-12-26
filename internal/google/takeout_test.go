@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +78,7 @@ func TestImportTakeout_TakeoutPrefixExtractsMedia(t *testing.T) {
 	takeoutDir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Takeout/Google Photos/Trip/photo1.jpg":              string(jpegData),
@@ -299,7 +301,7 @@ func TestImportTakeout_RerunSkipsAllFiles(t *testing.T) {
 	outputDir := t.TempDir()
 
 	// Minimal valid JPEG that jpegmeta.SetMetadata can write XMP into.
-	jpegData := string([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9})
+	jpegData := string([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9})
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Google Photos/Trip/photo.jpg":                             jpegData,
@@ -578,7 +580,7 @@ func TestImportTakeout_SupplementalMetadataSidecar(t *testing.T) {
 	takeoutDir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Google Photos/Trip/photo.jpg":                                string(jpegData),
@@ -624,7 +626,7 @@ func TestImportTakeout_MetadataFromJSON(t *testing.T) {
 	outputDir := t.TempDir()
 
 	// Create a minimal valid JPEG with SOI marker so jpegmeta.SetMetadata works
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, takeoutDir, map[string]string{
 		"Google Photos/Trip/photo.jpg":      string(jpegData),
@@ -671,7 +673,7 @@ func TestImportTakeout_MetadataFromCrossZipSidecar(t *testing.T) {
 	outputDir := t.TempDir()
 
 	// Minimal valid JPEG for XMP embedding
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	createTestZip(t, dir, map[string]string{
 		"Google Photos/Trip/photo.jpg": string(jpegData),
@@ -724,7 +726,7 @@ func TestImportTakeout_CrossZipSidecarWithDuplicatePaths(t *testing.T) {
 	dir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	// Zip 1: has both the media and a sidecar with title "Zip1 Title"
 	createTestZip(t, dir, map[string]string{
@@ -769,7 +771,7 @@ func TestImportTakeout_CrossZipSidecarMediaInLaterZip(t *testing.T) {
 	dir := t.TempDir()
 	outputDir := t.TempDir()
 
-	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0xFF, 0xD9}
+	jpegData := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9}
 
 	// Zip 1: only has a sidecar (different content than zip 2)
 	createTestZip(t, dir, map[string]string{
@@ -953,5 +955,282 @@ func TestImportTakeout_NoSidecarLogsNoDate(t *testing.T) {
 	// that date was never written to the extracted file.
 	if strings.Contains(out, "(2020-06-15)") {
 		t.Errorf("extracted log line must not include a date when no sidecar was matched, got:\n%s", out)
+	}
+}
+
+// readOutputContents returns the sorted contents of the media files directly in dir.
+func readOutputContents(t *testing.T, dir string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var contents []string
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents = append(contents, string(data))
+	}
+	sort.Strings(contents)
+	return contents
+}
+
+func TestImportTakeout_ResumeKeepsSameNameFromOtherYear(t *testing.T) {
+	takeoutDir := t.TempDir()
+	outputDir := t.TempDir()
+	createTestZip(t, takeoutDir, map[string]string{
+		"Google Photos/IMG_0001.png":                  "root",
+		"Google Photos/Photos from 2019/IMG_0001.png": "from 2019",
+		"Google Photos/Photos from 2022/IMG_0001.png": "from 2022",
+	})
+
+	// Interrupt the first run after one file.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := ImportTakeout(ctx, takeoutDir, outputDir, nil, true, withAfterExtract(cancel)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first run: error = %v, want context.Canceled", err)
+	}
+
+	result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, true)
+	if err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+	if result.Succeeded != 2 || result.Skipped != 1 {
+		t.Errorf("second run: succeeded=%d skipped=%d, want 2 and 1", result.Succeeded, result.Skipped)
+	}
+	want := []string{"from 2019", "from 2022", "root"}
+	if got := readOutputContents(t, outputDir); !slices.Equal(got, want) {
+		t.Errorf("output contents = %q, want %q", got, want)
+	}
+}
+
+func TestImportTakeout_LegacyImportLog(t *testing.T) {
+	// Logs from earlier versions record year-folder files by bare filename.
+	tests := []struct {
+		name          string
+		log           string
+		wantSucceeded int
+		wantSkipped   int
+	}{
+		{"all copies logged", "IMG_0001.png\nIMG_0001.png\n", 0, 2},
+		{"ambiguous copies are extracted again", "IMG_0001.png\n", 2, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			takeoutDir := t.TempDir()
+			outputDir := t.TempDir()
+			createTestZip(t, takeoutDir, map[string]string{
+				"Google Photos/Photos from 2019/IMG_0001.png": "from 2019",
+				"Google Photos/Photos from 2022/IMG_0001.png": "from 2022",
+			})
+			if err := os.WriteFile(filepath.Join(outputDir, importLogFile), []byte(tt.log), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, true)
+			if err != nil {
+				t.Fatalf("import failed: %v", err)
+			}
+			if result.Succeeded != tt.wantSucceeded || result.Skipped != tt.wantSkipped {
+				t.Errorf("succeeded=%d skipped=%d, want %d and %d", result.Succeeded, result.Skipped, tt.wantSucceeded, tt.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestImportTakeout_SidecarMatching(t *testing.T) {
+	const (
+		firstTaken  = 1500000000
+		secondTaken = 1600000000
+	)
+	sidecar := func(ts int64) string {
+		return fmt.Sprintf(`{"photoTakenTime":{"timestamp":"%d"}}`, ts)
+	}
+	uuidName := "3F2504E0-4F89-11D3-9A0C-0305E82C3301.png"
+
+	tests := []struct {
+		name     string
+		sidecars map[string]int64 // sidecar filename -> photoTakenTime
+		want     map[string]int64 // media filename -> expected mtime
+	}{
+		{
+			name:     "sidecar name cut off inside supplemental",
+			sidecars: map[string]int64{(uuidName + ".supplemental-metadata")[:46] + ".json": firstTaken},
+			want:     map[string]int64{uuidName: firstTaken},
+		},
+		{
+			name:     "sidecar name cut off after the dot",
+			sidecars: map[string]int64{"photo.png..json": firstTaken},
+			want:     map[string]int64{"photo.png": firstTaken},
+		},
+		{
+			name: "numbered supplemental sidecars",
+			sidecars: map[string]int64{
+				"IMG.png.supplemental-metadata.json":    firstTaken,
+				"IMG.png.supplemental-metadata(1).json": secondTaken,
+			},
+			want: map[string]int64{"IMG.png": firstTaken, "IMG(1).png": secondTaken},
+		},
+		{
+			name:     "edited copy shares the original's sidecar",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata.json": firstTaken},
+			want:     map[string]int64{"IMG.png": firstTaken, "IMG-edited.png": firstTaken},
+		},
+		{
+			name:     "numbered edited copy without its original",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata(1).json": firstTaken},
+			want:     map[string]int64{"IMG-edited(1).png": firstTaken},
+		},
+		{
+			name:     "both numbered edited forms without their original",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata(1).json": firstTaken},
+			want:     map[string]int64{"IMG-edited(1).png": firstTaken, "IMG(1)-edited.png": firstTaken},
+		},
+		{
+			name:     "both numbered edited forms with a cut-off sidecar name",
+			sidecars: map[string]int64{strings.Repeat("a", 41) + ".p(1).json": firstTaken},
+			want: map[string]int64{
+				strings.Repeat("a", 41) + "-edited(1).png": firstTaken,
+				strings.Repeat("a", 41) + "(1)-edited.png": firstTaken,
+			},
+		},
+		{
+			name:     "edited copy of a numbered file without its original",
+			sidecars: map[string]int64{"IMG.png.supplemental-metadata(1).json": firstTaken},
+			want:     map[string]int64{"IMG(1)-edited.png": firstTaken},
+		},
+		{
+			name: "numbered edited copy shares the numbered original's sidecar",
+			sidecars: map[string]int64{
+				"IMG.png.supplemental-metadata.json":    firstTaken,
+				"IMG.png.supplemental-metadata(1).json": secondTaken,
+			},
+			want: map[string]int64{
+				"IMG.png": firstTaken, "IMG(1).png": secondTaken, "IMG-edited(1).png": secondTaken,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			takeoutDir := t.TempDir()
+			outputDir := t.TempDir()
+			files := make(map[string]string)
+			for name, ts := range tt.sidecars {
+				files["Google Photos/Trip/"+name] = sidecar(ts)
+			}
+			for name := range tt.want {
+				files["Google Photos/Trip/"+name] = "data"
+			}
+			createTestZip(t, takeoutDir, files)
+
+			result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, false)
+			if err != nil {
+				t.Fatalf("import failed: %v", err)
+			}
+			if len(result.Warnings) != 0 {
+				t.Errorf("unexpected warnings: %v", result.Warnings)
+			}
+			for name, ts := range tt.want {
+				info, err := os.Stat(filepath.Join(outputDir, "Trip", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.ModTime().Unix(); got != ts {
+					t.Errorf("%s mtime = %d, want %d", name, got, ts)
+				}
+			}
+		})
+	}
+}
+
+func TestMatchJSONToMedia_NumberedSidecarNotAppliedToOriginal(t *testing.T) {
+	media := []string{"IMG.jpg"}
+	if got := matchJSONToMedia("IMG.jpg.supplemental-metadata(1).json", media); got != "" {
+		t.Errorf("matchJSONToMedia() = %q, want no match", got)
+	}
+}
+
+func TestImportTakeout_WarnsAboutMissingSidecars(t *testing.T) {
+	takeoutDir := t.TempDir()
+	createTestZip(t, takeoutDir, map[string]string{
+		"Google Photos/Trip/a.png":      "data",
+		"Google Photos/Trip/b.png":      "data",
+		"Google Photos/Trip/c.png":      "data",
+		"Google Photos/Trip/c.png.json": `{"photoTakenTime":{"timestamp":"1500000000"}}`,
+	})
+
+	result, err := ImportTakeout(context.Background(), takeoutDir, t.TempDir(), nil, false)
+	if err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0].Message, "2 files had no matching metadata") {
+		t.Errorf("warnings = %v, want one for 2 files without metadata", result.Warnings)
+	}
+
+	result, err = ImportTakeout(context.Background(), takeoutDir, t.TempDir(), nil, true)
+	if err != nil {
+		t.Fatalf("import with noMetadata failed: %v", err)
+	}
+	if len(result.Warnings) != 0 {
+		t.Errorf("noMetadata should not warn about sidecars, got %v", result.Warnings)
+	}
+}
+
+func TestImportTakeout_EditedCopyUsesSidecarFromSameZip(t *testing.T) {
+	const (
+		firstTaken  = 1500000000
+		secondTaken = 1600000000
+	)
+	takeoutDir := t.TempDir()
+	outputDir := t.TempDir()
+	// Both parts hold a different photo with the same name and its own sidecar.
+	parts := []struct {
+		zipName string
+		label   string
+		taken   int64
+	}{
+		{"takeout-001.zip", "first", firstTaken},
+		{"takeout-002.zip", "second", secondTaken},
+	}
+	want := make(map[string]int64) // file content -> expected mtime
+	for _, part := range parts {
+		createTestZip(t, takeoutDir, map[string]string{
+			"Google Photos/Trip/IMG.png":        part.label + " original",
+			"Google Photos/Trip/IMG-edited.png": part.label + " edited",
+			"Google Photos/Trip/IMG.png.supplemental-metadata.json": fmt.Sprintf(
+				`{"photoTakenTime":{"timestamp":"%d"}}`, part.taken),
+		})
+		if err := os.Rename(filepath.Join(takeoutDir, "takeout.zip"), filepath.Join(takeoutDir, part.zipName)); err != nil {
+			t.Fatal(err)
+		}
+		want[part.label+" original"] = part.taken
+		want[part.label+" edited"] = part.taken
+	}
+
+	if _, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, false); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+
+	paths, err := filepath.Glob(filepath.Join(outputDir, "Trip", "*.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != len(want) {
+		t.Fatalf("got %d files, want %d: %v", len(paths), len(want), paths)
+	}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.ModTime().Unix(); got != want[string(data)] {
+			t.Errorf("%s (%s) mtime = %d, want %d", filepath.Base(p), data, got, want[string(data)])
+		}
 	}
 }

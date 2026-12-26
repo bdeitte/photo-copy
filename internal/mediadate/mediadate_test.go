@@ -53,7 +53,7 @@ func TestResolveDate_JPEG_WithExif(t *testing.T) {
 	}
 
 	got := ResolveDate(path)
-	want := time.Date(2020, 6, 15, 14, 30, 0, 0, time.UTC)
+	want := time.Date(2020, 6, 15, 14, 30, 0, 0, time.Local) // EXIF has no time zone
 	if !got.Equal(want) {
 		t.Errorf("ResolveDate() = %v, want %v", got, want)
 	}

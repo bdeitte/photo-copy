@@ -33,8 +33,8 @@ func TestMatchJSONToMedia_SupplementalMetadata(t *testing.T) {
 func TestMatchJSONToMedia_SupplementalMetadataEdited(t *testing.T) {
 	media := []string{"photo-edited.jpg"}
 	got := matchJSONToMedia("photo.jpg.supplemental-metadata.json", media)
-	if got != "photo-edited.jpg" {
-		t.Errorf("matchJSONToMedia() = %q, want %q", got, "photo-edited.jpg")
+	if got != "photo.jpg" {
+		t.Errorf("matchJSONToMedia() = %q, want the original's name %q", got, "photo.jpg")
 	}
 }
 
@@ -104,25 +104,24 @@ func TestMatchJSONToMedia_BracketSwap(t *testing.T) {
 
 func TestMatchJSONToMedia_EditedSuffix(t *testing.T) {
 	tests := []struct {
-		name     string
-		json     string
-		media    []string
-		wantName string
+		name  string
+		json  string
+		media []string
 	}{
-		{"english", "photo.jpg.json", []string{"photo-edited.jpg"}, "photo-edited.jpg"},
-		{"german", "photo.jpg.json", []string{"photo-bearbeitet.jpg"}, "photo-bearbeitet.jpg"},
-		{"french", "photo.jpg.json", []string{"photo-modifié.jpg"}, "photo-modifié.jpg"},
-		{"polish", "photo.jpg.json", []string{"photo-edytowane.jpg"}, "photo-edytowane.jpg"},
-		{"dutch", "photo.jpg.json", []string{"photo-bewerkt.jpg"}, "photo-bewerkt.jpg"},
-		{"italian", "photo.jpg.json", []string{"photo-modificato.jpg"}, "photo-modificato.jpg"},
-		{"spanish", "photo.jpg.json", []string{"photo-ha editado.jpg"}, "photo-ha editado.jpg"},
+		{"english", "photo.jpg.json", []string{"photo-edited.jpg"}},
+		{"german", "photo.jpg.json", []string{"photo-bearbeitet.jpg"}},
+		{"french", "photo.jpg.json", []string{"photo-modifié.jpg"}},
+		{"polish", "photo.jpg.json", []string{"photo-edytowane.jpg"}},
+		{"dutch", "photo.jpg.json", []string{"photo-bewerkt.jpg"}},
+		{"italian", "photo.jpg.json", []string{"photo-modificato.jpg"}},
+		{"spanish", "photo.jpg.json", []string{"photo-ha editado.jpg"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := matchJSONToMedia(tt.json, tt.media)
-			if got != tt.wantName {
-				t.Errorf("matchJSONToMedia() = %q, want %q", got, tt.wantName)
+			if got != "photo.jpg" {
+				t.Errorf("matchJSONToMedia() = %q, want the original's name %q", got, "photo.jpg")
 			}
 		})
 	}
@@ -146,8 +145,8 @@ func TestMatchJSONToMedia_EditedWithBracketSwap(t *testing.T) {
 	// Combination: edited suffix + bracket swap
 	media := []string{"image(3)-edited.jpg"}
 	got := matchJSONToMedia("image.jpg(3).json", media)
-	if got != "image(3)-edited.jpg" {
-		t.Errorf("matchJSONToMedia() = %q, want %q", got, "image(3)-edited.jpg")
+	if got != "image(3).jpg" {
+		t.Errorf("matchJSONToMedia() = %q, want the original's name %q", got, "image(3).jpg")
 	}
 }
 
@@ -193,8 +192,8 @@ func TestMatchJSONToMedia_NFCNormalization(t *testing.T) {
 	nfdMedia := norm.NFD.String("photo-modifié.jpg")
 	media := []string{nfdMedia}
 	got := matchJSONToMedia("photo.jpg.json", media)
-	if got != nfdMedia {
-		t.Errorf("matchJSONToMedia() = %q, want %q", got, nfdMedia)
+	if got != "photo.jpg" {
+		t.Errorf("matchJSONToMedia() = %q, want the original's name %q", got, "photo.jpg")
 	}
 }
 

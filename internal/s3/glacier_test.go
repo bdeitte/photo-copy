@@ -191,7 +191,7 @@ func main() {}
 `
 	binary := buildFakeBinary(t, src)
 	log := logging.New(false, nil)
-	err := initiateRestore(context.Background(), binary, "/tmp/config.conf", "s3:bucket/prefix", []string{"photo.jpg"}, log)
+	_, err := initiateRestore(context.Background(), binary, "/tmp/config.conf", "s3:bucket/prefix", []string{"photo.jpg"}, log)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -204,8 +204,23 @@ func main() { os.Exit(1) }
 `
 	binary := buildFakeBinary(t, src)
 	log := logging.New(false, nil)
-	err := initiateRestore(context.Background(), binary, "/tmp/config.conf", "s3:bucket/prefix", []string{"photo.jpg"}, log)
+	_, err := initiateRestore(context.Background(), binary, "/tmp/config.conf", "s3:bucket/prefix", []string{"photo.jpg"}, log)
 	if err == nil {
 		t.Fatal("expected error from failed restore")
+	}
+}
+
+func TestInitiateRestore_RefusedByS3(t *testing.T) {
+	// rclone exits with status 0 even if S3 refuses every restore.
+	binary := buildFakeBinary(t, "package main\nimport \"os\"\nfunc main() { print(\"a log line on stderr\\n\"); os.Stdout.WriteString(`["+
+		`{"Status":"OK","Remote":"a.jpg"},`+
+		`{"Status":"api error RestoreAlreadyInProgress: Object restore is already in progress","Remote":"b.jpg"},`+
+		`{"Status":"api error AccessDenied: Access Denied","Remote":"c.jpg"}`+"]`) }\n")
+	refused, err := initiateRestore(context.Background(), binary, "/tmp/config.conf", "s3:bucket", []string{"a.jpg", "b.jpg", "c.jpg"}, logging.New(false, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refused) != 1 || refused[0].File != "c.jpg" || !strings.Contains(refused[0].Reason, "AccessDenied") {
+		t.Errorf("refused = %v, want only c.jpg", refused)
 	}
 }

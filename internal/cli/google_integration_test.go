@@ -57,7 +57,7 @@ func TestGoogleUpload_HappyPath(t *testing.T) {
 			filename := r.Header.Get("X-Goog-Upload-File-Name")
 			_, _ = w.Write([]byte("token-" + filename))
 		}).
-		OnBatchCreate(mockserver.RespondJSON(200, map[string]any{})).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -105,7 +105,7 @@ func TestGoogleUpload_ResumesFromLog(t *testing.T) {
 		OnUploadBytes(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("upload-token"))
 		}).
-		OnBatchCreate(mockserver.RespondJSON(200, map[string]any{})).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -143,7 +143,7 @@ func TestGoogleUpload_RetryOnUpload429(t *testing.T) {
 				_, _ = w.Write([]byte("upload-token-after-retry"))
 			},
 		)).
-		OnBatchCreate(mockserver.RespondJSON(200, map[string]any{})).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -183,7 +183,7 @@ func TestGoogleUpload_PartialFailure(t *testing.T) {
 			mu.Unlock()
 			if n == 0 {
 				// First file succeeds
-				mockserver.RespondJSON(200, map[string]any{})(w, r)
+				mockserver.RespondMediaItemCreated()(w, r)
 			} else {
 				// Second file fails persistently
 				mockserver.RespondStatus(500)(w, r)
@@ -206,7 +206,7 @@ func TestGoogleUpload_PartialFailure(t *testing.T) {
 	if len(logLines) != 1 {
 		t.Errorf("upload log has %d entries, want 1 (only successful file)", len(logLines))
 	}
-	if len(logLines) > 0 && logLines[0] != "a_good.jpg" {
+	if len(logLines) > 0 && !strings.HasPrefix(logLines[0], "a_good.jpg\t") {
 		t.Errorf("upload log entry = %q, want a_good.jpg", logLines[0])
 	}
 }
@@ -224,7 +224,7 @@ func TestGoogleUpload_LimitFlag(t *testing.T) {
 		OnUploadBytes(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("token"))
 		}).
-		OnBatchCreate(mockserver.RespondJSON(200, map[string]any{})).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -256,7 +256,7 @@ func TestGoogleUpload_NestedSubdirectories(t *testing.T) {
 		OnUploadBytes(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("token"))
 		}).
-		OnBatchCreate(mockserver.RespondJSON(200, map[string]any{})).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -283,7 +283,7 @@ func TestGoogleUpload_NestedSubdirectories(t *testing.T) {
 	logLines := readLines(t, filepath.Join(inputDir, ".photo-copy-upload.log"))
 	hasNested := false
 	for _, line := range logLines {
-		if line == filepath.Join("album", "nested.jpg") {
+		if strings.HasPrefix(line, filepath.Join("album", "nested.jpg")+"\t") {
 			hasNested = true
 		}
 	}
@@ -309,7 +309,7 @@ func TestGoogleUpload_NoSubdirLogWhenAllUploaded(t *testing.T) {
 		OnUploadBytes(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("token"))
 		}).
-		OnBatchCreate(mockserver.RespondJSON(200, map[string]any{})).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -357,7 +357,7 @@ func TestGoogleUpload_DateRange(t *testing.T) {
 		OnUploadBytes(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("token"))
 		}).
-		OnBatchCreate(mockserver.RespondJSON(200, map[string]any{})).
+		OnBatchCreate(mockserver.RespondMediaItemCreated()).
 		Start()
 
 	setTestEnv(t, configDir)
@@ -374,7 +374,7 @@ func TestGoogleUpload_DateRange(t *testing.T) {
 	if len(logLines) != 1 {
 		t.Errorf("upload log has %d entries, want 1", len(logLines))
 	}
-	if len(logLines) > 0 && logLines[0] != "in_range.jpg" {
+	if len(logLines) > 0 && !strings.HasPrefix(logLines[0], "in_range.jpg\t") {
 		t.Errorf("upload log entry = %q, want in_range.jpg", logLines[0])
 	}
 
@@ -545,5 +545,67 @@ func TestGoogleUpload_FatalError_NoSummary(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "collecting media files") {
 		t.Errorf("expected 'collecting media files' error, got: %v", err)
+	}
+}
+
+func TestGoogleUpload_ItemNotConfirmedIsFailure(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		body       map[string]any
+		wantReason string
+	}{
+		{
+			name:   "item error in 200 response",
+			status: 200,
+			body: map[string]any{"newMediaItemResults": []map[string]any{{
+				"uploadToken": "token",
+				"status":      map[string]any{"code": 3, "message": "Failed: could not create item"},
+			}}},
+			wantReason: "Failed: could not create item",
+		},
+		{
+			name:   "item error in 207 response",
+			status: 207,
+			body: map[string]any{"newMediaItemResults": []map[string]any{{
+				"uploadToken": "token",
+				"status":      map[string]any{"code": 8, "message": "Quota exceeded"},
+			}}},
+			wantReason: "Quota exceeded",
+		},
+		{
+			name:       "no item results",
+			status:     200,
+			body:       map[string]any{},
+			wantReason: "did not confirm",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inputDir := t.TempDir()
+			configDir := t.TempDir()
+			setupGoogleConfig(t, configDir)
+			_ = os.WriteFile(filepath.Join(inputDir, "photo.jpg"), testImageData, 0644)
+
+			mock := mockserver.NewGoogle(t).
+				OnUploadBytes(mockserver.RespondBytes(200, []byte("token"))).
+				OnBatchCreate(mockserver.RespondJSON(tt.status, tt.body)).
+				Start()
+
+			setTestEnv(t, configDir)
+			t.Setenv("PHOTO_COPY_GOOGLE_API_URL", mock.BaseURL)
+			t.Setenv("PHOTO_COPY_GOOGLE_TOKEN", "skip")
+
+			err, stderr := executeCmdCapture(t, "google", "upload", inputDir)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(inputDir, ".photo-copy-upload.log")); !os.IsNotExist(err) {
+				t.Errorf("rejected file must not be recorded in the upload log (stat err: %v)", err)
+			}
+			if !strings.Contains(stderr, "1 failed") || !strings.Contains(stderr, tt.wantReason) {
+				t.Errorf("output should report 1 failure with reason %q, got:\n%s", tt.wantReason, stderr)
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/briandeitte/photo-copy/internal/daterange"
@@ -22,7 +25,7 @@ import (
 const (
 	defaultUploadURL      = "https://photoslibrary.googleapis.com/v1/uploads"
 	defaultBatchCreateURL = "https://photoslibrary.googleapis.com/v1/mediaItems:batchCreate"
-	dailyLimit            = 10000
+	defaultDailyLimit     = 10000
 )
 
 // uploadURL returns the Google Photos upload endpoint URL.
@@ -49,14 +52,24 @@ func (c *Client) batchCreateURL() string {
 	return defaultBatchCreateURL
 }
 
+// maxPerRun returns how many files one run may upload.
+func (c *Client) maxPerRun() int {
+	if c.dailyLimit > 0 {
+		return c.dailyLimit
+	}
+	return defaultDailyLimit
+}
+
 // Upload uploads all media files from inputDir to Google Photos.
 func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRange *daterange.DateRange) (*transfer.Result, error) {
 	result := transfer.NewResult("google-photos", "upload", inputDir)
 
-	files, err := collectMediaFiles(inputDir)
+	found, err := media.Scan(ctx, inputDir, media.IsSupportedFile)
 	if err != nil {
 		return result, fmt.Errorf("collecting media files: %w", err)
 	}
+	result.AddWarnings(found.Warnings()...)
+	files := found.Files
 
 	c.log.Info("found %d media files in %s", len(files), inputDir)
 
@@ -66,19 +79,37 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		return result, fmt.Errorf("loading upload log: %w", err)
 	}
 
-	// Filter already uploaded files
+	// Filter already uploaded files. A file that changed since then, or another
+	// one that now has the same name, is uploaded.
+	if len(uploaded) > 0 {
+		c.log.Info("comparing files with the upload log (this may take a while)...")
+	}
 	var toUpload []string
+	alreadyUploaded := 0
 	for _, f := range files {
-		if !uploaded[f] {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		logged, ok := uploaded[f]
+		if ok && !logged.matches(ctx, filepath.Join(inputDir, f)) {
+			c.log.Info("%s changed after it was uploaded, uploading it again", f)
+			ok = false
+		}
+		if ok {
+			alreadyUploaded++
+		} else {
 			toUpload = append(toUpload, f)
 		}
 	}
 
 	// Filter by date range
+	dateFiltered := 0
 	if dateRange != nil {
 		var filtered []string
-		dateFiltered := 0
 		for _, relPath := range toUpload {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			fullPath := filepath.Join(inputDir, relPath)
 			fileDate := mediadate.ResolveDate(fullPath)
 			switch {
@@ -99,26 +130,37 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		toUpload = filtered
 	}
 
-	if len(toUpload) == 0 {
-		c.log.Info("all files already uploaded")
-		result.Expected = len(uploaded)
-		result.RecordSkip(len(uploaded))
+	if err := ctx.Err(); err != nil {
 		result.Finish()
-		return result, nil
+		return result, err
 	}
 
-	if len(toUpload) > dailyLimit {
-		c.log.Info("limiting upload to %d files (daily limit)", dailyLimit)
-		toUpload = toUpload[:dailyLimit]
+	result.RecordSkip(alreadyUploaded)
+	if len(toUpload) == 0 {
+		if len(files) == 0 {
+			c.log.Info("no supported media files found in %s", inputDir)
+		} else {
+			c.log.Info("nothing to upload: %d files already uploaded, %d outside date range", alreadyUploaded, dateFiltered)
+		}
+		result.Expected = len(files)
+		result.Finish()
+		return result, nil
 	}
 
 	if limit > 0 && len(toUpload) > limit {
 		c.log.Info("limiting upload to %d files (--limit flag)", limit)
 		toUpload = toUpload[:limit]
+		result.Limited = true
 	}
 
-	result.Expected = len(toUpload) + len(uploaded)
-	result.RecordSkip(len(uploaded))
+	if left := len(toUpload) - c.maxPerRun(); left > 0 {
+		c.log.Info("limiting upload to %d files (daily limit)", c.maxPerRun())
+		toUpload = toUpload[:c.maxPerRun()]
+		result.AddWarnings(fmt.Sprintf("files not uploaded because Google Photos allows only %d a day: %d. Run this command again tomorrow to upload them.",
+			c.maxPerRun(), left))
+	}
+
+	result.Expected = len(toUpload) + alreadyUploaded + dateFiltered
 
 	// Log subdirectories after all filtering is done
 	seenDirs := make(map[string]bool)
@@ -130,10 +172,15 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		}
 	}
 
-	c.log.Info("uploading %d files (%d already uploaded)", len(toUpload), len(uploaded))
+	c.log.Info("uploading %d files (%d already uploaded)", len(toUpload), alreadyUploaded)
 	estimator := transfer.NewEstimator()
 
 	for i, relPath := range toUpload {
+		if err := ctx.Err(); err != nil {
+			result.Finish()
+			return result, err
+		}
+
 		filename := filepath.Base(relPath)
 		fullPath := filepath.Join(inputDir, relPath)
 		dateStr := ""
@@ -143,8 +190,12 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		c.log.Info("[%d/%d] %suploading %s%s", i+1, len(toUpload), estimator.Estimate(len(toUpload)-(i+1)), relPath, dateStr)
 		c.log.Debug("reading file: %s", fullPath)
 
-		uploadToken, err := c.uploadBytes(ctx, fullPath, filename)
+		uploadToken, file, err := c.uploadBytes(ctx, fullPath, filename)
 		if err != nil {
+			if ctx.Err() != nil {
+				result.Finish()
+				return result, ctx.Err()
+			}
 			if errors.Is(err, errTokenExpired) {
 				result.Finish()
 				return result, err
@@ -157,6 +208,10 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 
 		c.log.Debug("got upload token for %s, creating media item", relPath)
 		if err := c.createMediaItem(ctx, uploadToken, filename); err != nil {
+			if ctx.Err() != nil {
+				result.Finish()
+				return result, ctx.Err()
+			}
 			if errors.Is(err, errTokenExpired) {
 				result.Finish()
 				return result, err
@@ -167,16 +222,10 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 			continue
 		}
 
-		if err := appendUploadLog(logPath, relPath); err != nil {
+		if err := appendUploadLog(logPath, relPath, file); err != nil {
 			c.log.Error("failed to update upload log: %v", err)
 		}
-
-		info, statErr := os.Stat(fullPath)
-		if statErr == nil {
-			result.RecordSuccess(info.Size())
-		} else {
-			result.RecordSuccess(0)
-		}
+		result.RecordSuccess(file.size)
 		c.log.Debug("successfully uploaded %s", relPath)
 		estimator.Tick()
 	}
@@ -185,11 +234,12 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	return result, nil
 }
 
-// uploadBytes uploads raw file bytes and returns an upload token.
-func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (string, error) {
+// uploadBytes uploads raw file bytes and returns an upload token and what was
+// uploaded.
+func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (token string, file uploadedFile, err error) {
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return "", fmt.Errorf("reading file: %w", err)
+		return "", uploadedFile{}, fmt.Errorf("reading file: %w", err)
 	}
 
 	resp, err := c.retryableDo(ctx, func() (*http.Request, error) {
@@ -203,29 +253,30 @@ func (c *Client) uploadBytes(ctx context.Context, filePath, filename string) (st
 		return req, nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("upload request failed: %w", err)
+		return "", uploadedFile{}, fmt.Errorf("upload request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("reading response: %w", err)
+		return "", uploadedFile{}, fmt.Errorf("reading response: %w", err)
 	}
 	c.log.Debug("upload response body: %s", string(body))
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(body))
+		return "", uploadedFile{}, fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
-	return string(body), nil
+	file = uploadedFile{size: int64(len(data)), sha256: fmt.Sprintf("%x", sha256.Sum256(data))}
+	return string(body), file, nil
 }
 
-// createMediaItem creates a media item in Google Photos from an upload token.
+// createMediaItem creates a media item in Google Photos from an upload token. It sets
+// no description, because that field is for text that people write.
 func (c *Client) createMediaItem(ctx context.Context, uploadToken, filename string) error {
 	payload := map[string]any{
 		"newMediaItems": []map[string]any{
 			{
-				"description": filename,
 				"simpleMediaItem": map[string]string{
 					"uploadToken": uploadToken,
 					"fileName":    filename,
@@ -259,41 +310,85 @@ func (c *Client) createMediaItem(ctx context.Context, uploadToken, filename stri
 	}
 	c.log.Debug("createMediaItem response body: %s", string(body))
 
-	if resp.StatusCode != http.StatusOK {
+	// 207 Multi-Status carries per-item results in the same format as 200.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMultiStatus {
 		return fmt.Errorf("create failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
+	return checkMediaItemCreated(body)
+}
+
+// batchCreateResponse is the part of the mediaItems:batchCreate response needed
+// to tell whether each item was created.
+type batchCreateResponse struct {
+	NewMediaItemResults []struct {
+		Status struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"status"`
+	} `json:"newMediaItemResults"`
+}
+
+// checkMediaItemCreated returns an error unless the response confirms the item
+// was created. Google reports per-item failures inside a successful HTTP
+// response, so the HTTP status alone is not enough.
+func checkMediaItemCreated(body []byte) error {
+	var parsed batchCreateResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return fmt.Errorf("decoding create response: %w", err)
+	}
+	if len(parsed.NewMediaItemResults) == 0 {
+		return fmt.Errorf("Google Photos did not confirm the item was created: %s", string(body)) //nolint:staticcheck // proper noun
+	}
+	for _, r := range parsed.NewMediaItemResults {
+		if r.Status.Code != 0 {
+			return fmt.Errorf("Google Photos rejected the item: %s (code %d)", r.Status.Message, r.Status.Code) //nolint:staticcheck // proper noun
+		}
+	}
 	return nil
 }
 
-// collectMediaFiles walks a directory recursively and returns relative paths
-// of supported media files.
-func collectMediaFiles(dir string) ([]string, error) {
-	var files []string
-
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if media.IsSupportedFile(d.Name()) {
-			rel, relErr := filepath.Rel(dir, path)
-			if relErr != nil {
-				return fmt.Errorf("computing relative path: %w", relErr)
-			}
-			files = append(files, rel)
-		}
-		return nil
-	})
-
-	return files, err
+// uploadedFile identifies the contents of an uploaded file.
+type uploadedFile struct {
+	size   int64  // unknownSize if an earlier version logged only the path
+	sha256 string // empty if an earlier version logged only the path and size
 }
 
-// loadUploadLog reads the upload log and returns a set of already-uploaded filenames.
-func loadUploadLog(path string) (map[string]bool, error) {
-	result := make(map[string]bool)
+const unknownSize = -1
+
+// matches reports whether the file at path still has the contents that were uploaded,
+// as far as the log can tell. It reads the whole file, because a different photo can
+// have the same size and modification time.
+func (u uploadedFile) matches(ctx context.Context, path string) bool {
+	if u.size == unknownSize {
+		return true
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() != u.size {
+		return false
+	}
+	if u.sha256 == "" {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	hash := sha256.New()
+	if _, err := copyWithContext(ctx, hash, f); err != nil {
+		return false
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)) == u.sha256
+}
+
+// uploadLogRe matches an upload log line: path, size and SHA-256, separated by tabs.
+// Earlier versions logged only the path and size, or only the path.
+var uploadLogRe = regexp.MustCompile(`^(.*)\t(\d+)(?:\t([0-9a-f]{64}))?$`)
+
+// loadUploadLog reads the upload log and returns the uploaded files by relative path.
+func loadUploadLog(path string) (map[string]uploadedFile, error) {
+	result := make(map[string]uploadedFile)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -306,17 +401,26 @@ func loadUploadLog(path string) (map[string]bool, error) {
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line != "" {
-			result[line] = true
+		line := scanner.Text()
+		m := uploadLogRe.FindStringSubmatch(line)
+		if m == nil {
+			if line = strings.TrimSpace(line); line != "" {
+				result[line] = uploadedFile{size: unknownSize}
+			}
+			continue
 		}
+		size, err := strconv.ParseInt(m[2], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("reading upload log: %w", err)
+		}
+		result[m[1]] = uploadedFile{size: size, sha256: m[3]}
 	}
 
 	return result, scanner.Err()
 }
 
-// appendUploadLog adds a filename to the upload log.
-func appendUploadLog(path, filename string) (err error) {
+// appendUploadLog adds an uploaded file to the upload log.
+func appendUploadLog(path, filename string, file uploadedFile) (err error) {
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return fmt.Errorf("opening upload log: %w", err)
@@ -327,6 +431,6 @@ func appendUploadLog(path, filename string) (err error) {
 		}
 	}()
 
-	_, err = fmt.Fprintln(f, filename)
+	_, err = fmt.Fprintf(f, "%s\t%d\t%s\n", filename, file.size, file.sha256)
 	return err
 }

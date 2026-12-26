@@ -1,17 +1,17 @@
 package icloud
 
 import (
-	"bufio"
+	"cmp"
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/briandeitte/photo-copy/internal/daterange"
+	"github.com/briandeitte/photo-copy/internal/logging"
 	"github.com/briandeitte/photo-copy/internal/media"
 	"github.com/briandeitte/photo-copy/internal/mediadate"
 	"github.com/briandeitte/photo-copy/internal/transfer"
@@ -30,15 +30,23 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		return result, err
 	}
 
-	files, err := collectFiles(inputDir, limit, dateRange)
+	// osxphotos output is matched against these paths, so make them absolute.
+	absDir, err := filepath.Abs(inputDir)
+	if err != nil {
+		return result, fmt.Errorf("resolving input directory: %w", err)
+	}
+
+	files, limited, warnings, err := collectFiles(ctx, absDir, limit, dateRange)
 	if err != nil {
 		return result, fmt.Errorf("scanning files: %w", err)
 	}
+	result.Limited = limited
+	result.AddWarnings(warnings...)
 
 	// Log subdirectories found
 	seenDirs := make(map[string]bool)
 	for _, f := range files {
-		rel, relErr := filepath.Rel(inputDir, f)
+		rel, relErr := filepath.Rel(absDir, f)
 		if relErr != nil {
 			continue
 		}
@@ -55,27 +63,28 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 		return result, nil
 	}
 
-	total := len(files)
-	c.log.Info("found %d files to import into Photos.app", total)
+	// Any file osxphotos does not report on then shows up as a warning.
+	result.Expected = len(files)
+	c.log.Info("found %d files to import into Photos.app", len(files))
 
-	estimator := transfer.NewEstimator()
-	imported := 0
+	tracker := &importTracker{log: c.log, result: result, dir: absDir, estimator: transfer.NewEstimator()}
 
 	// Batch files to avoid exceeding OS ARG_MAX limit (~256KB on macOS).
-	for i := 0; i < len(files); i += uploadBatchSize {
-		end := i + uploadBatchSize
-		if end > len(files) {
-			end = len(files)
-		}
-		batch := files[i:end]
+	for rest := files; len(rest) > 0; {
+		n := splitPoint(rest, c.batchSize)
+		tracker.files, rest = rest[:n], rest[n:]
+		tracker.group = nil
+		tracker.match = ""
 
-		if err := c.runImportBatch(ctx, osxphotosPath, batch, result, estimator, &imported, total); err != nil {
-			result.Finish()
-			return result, err
+		args := buildUploadArgs(tracker.files)
+		c.log.Debug("running: %s %s", osxphotosPath, strings.Join(args, " "))
+		if err := runTool(ctx, osxphotosPath, args, tracker.handleLine); err != nil {
+			tracker.finish()
+			return result, fmt.Errorf("osxphotos failed: %w", err)
 		}
 	}
 
-	result.Finish()
+	tracker.finish()
 	return result, nil
 }
 
@@ -83,129 +92,199 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 // to avoid exceeding the OS ARG_MAX limit (~256KB on macOS).
 const uploadBatchSize = 500
 
-func (c *Client) runImportBatch(ctx context.Context, osxphotosPath string, files []string, result *transfer.Result, estimator *transfer.Estimator, imported *int, total int) error {
-	args := buildUploadArgs(files, c.log.IsDebug())
-	c.log.Debug("running: %s %s", osxphotosPath, strings.Join(args, " "))
+func buildUploadArgs(files []string) []string {
+	// --verbose makes osxphotos report each file. --skip-dups is needed because it
+	// otherwise imports files that are already in the library again. It matches on
+	// contents first, but then also on just the filename and size.
+	args := []string{"import", "--verbose", "--no-progress", "--skip-dups", "--"}
+	return append(args, files...)
+}
 
-	cmd := exec.CommandContext(ctx, osxphotosPath, args...)
+// splitPoint returns how many files to take from the start of files. That is limit,
+// or slightly more to keep files that differ only in their extension together.
+// osxphotos makes one live photo out of an image and a video only if it gets both at
+// once.
+// The files must be in the order that groupByStem gives.
+func splitPoint(files []string, limit int) int {
+	n := min(limit, len(files))
+	for n < len(files) && stem(files[n-1]) == stem(files[n]) {
+		n++
+	}
+	return n
+}
 
-	stdout, err := cmd.StdoutPipe()
+// stem returns a path without its extension.
+func stem(path string) string { return strings.TrimSuffix(path, filepath.Ext(path)) }
+
+// groupByStem moves files that differ only in their extension next to each other.
+// Other names can sort between them, such as a.HEIC-edited.jpg between a.HEIC and a.MOV.
+func groupByStem(files []string) {
+	first := make(map[string]int)
+	for i, f := range files {
+		if _, ok := first[stem(f)]; !ok {
+			first[stem(f)] = i
+		}
+	}
+	slices.SortStableFunc(files, func(a, b string) int { return cmp.Compare(first[stem(a)], first[stem(b)]) })
+}
+
+// collectFiles returns the paths of the media files in inputDir, after applying the
+// limit and date range. It reports whether the limit left files out, and warnings
+// about other files that are not included.
+func collectFiles(ctx context.Context, inputDir string, limit int, dateRange *daterange.DateRange) (files []string, limited bool, warnings []string, err error) {
+	found, err := media.Scan(ctx, inputDir, media.IsSupportedFile)
 	if err != nil {
-		return fmt.Errorf("creating stdout pipe: %w", err)
+		return nil, false, nil, err
 	}
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting osxphotos: %w", err)
-	}
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, bufio.MaxScanTokenSize), 1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Text()
-
-		if filename := parseImportLine(line); filename != "" {
-			*imported++
-			estimator.Tick()
-			remaining := total - *imported
-			c.log.Info("[%d/%d] %suploaded %s", *imported, total, estimator.Estimate(remaining), filename)
-			result.RecordSuccess(0)
-			continue
+	for _, rel := range found.Files {
+		if err := ctx.Err(); err != nil {
+			return nil, false, nil, err
 		}
-
-		if filename, reason := parseImportError(line); reason != "" {
-			c.log.Error("osxphotos: %s", line)
-			result.RecordError(filename, reason)
-			continue
-		}
-
-		c.log.Debug("osxphotos: %s", line)
-	}
-
-	if err := scanner.Err(); err != nil {
-		_ = cmd.Wait()
-		return fmt.Errorf("reading osxphotos output: %w", err)
-	}
-
-	if err := cmd.Wait(); err != nil {
-		return fmt.Errorf("osxphotos failed: %w", err)
-	}
-
-	return nil
-}
-
-func buildUploadArgs(files []string, debug bool) []string {
-	args := []string{"import"}
-
-	if debug {
-		args = append(args, "--verbose")
-	}
-
-	args = append(args, "--")
-	args = append(args, files...)
-
-	return args
-}
-
-// collectFiles walks inputDir and returns paths of supported media files,
-// applying limit and date-range filters.
-func collectFiles(inputDir string, limit int, dateRange *daterange.DateRange) ([]string, error) {
-	var files []string
-
-	err := filepath.WalkDir(inputDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if !media.IsSupportedFile(path) {
-			return nil
-		}
-
+		path := filepath.Join(inputDir, rel)
 		if dateRange != nil {
 			fileDate := mediadate.ResolveDate(path)
 			if !fileDate.IsZero() && !dateRange.Contains(fileDate) {
-				return nil
+				continue
 			}
 		}
-
 		files = append(files, path)
+	}
+	groupByStem(files)
+	if limit > 0 && len(files) > limit {
+		n := splitPoint(files, limit)
+		limited = n < len(files)
+		files = files[:n]
+	}
+	return files, limited, found.Warnings(), nil
+}
 
-		if limit > 0 && len(files) >= limit {
-			return filepath.SkipAll
+// osxphotos puts an emoji before any line that contains "error" or "warning",
+// even in a filename, so these allow leading symbols.
+var (
+	importStartRe = regexp.MustCompile(`^\W*Importing (.+) \(\d+/\d+\)$`)
+	importedRe    = regexp.MustCompile(`^\W*Imported (.+) with UUID \S+$`)
+	matchRe       = regexp.MustCompile(`^\W*File .+ appears to be a duplicate of photos in the library: (.+)$`)
+	duplicateRe   = regexp.MustCompile(`^\W*Skipping duplicate (.+)$`)
+	importErrorRe = regexp.MustCompile(`^\W*Error importing file (.+)$`)
+)
+
+// importTracker records per-file results from osxphotos output.
+//
+// osxphotos imports related files, such as a live photo's image and video, as one
+// group. It lists the whole group when it starts but names only the first file in
+// the outcome, so the group has to be remembered to count every file.
+type importTracker struct {
+	log       *logging.Logger
+	result    *transfer.Result
+	estimator *transfer.Estimator
+	dir       string   // directory being uploaded; files are reported relative to it
+	files     []string // files passed to the current osxphotos run
+	group     []string // relative paths of the files being imported
+	match     string   // library items that the current file is a duplicate of
+	unchecked int      // files skipped without being compared with the library
+}
+
+func (t *importTracker) handleLine(line string) {
+	if m := importStartRe.FindStringSubmatch(line); m != nil {
+		t.group = groupPaths(m[1], t.files, t.dir)
+		t.match = ""
+		t.log.Debug("osxphotos: %s", line)
+		return
+	}
+	if m := importedRe.FindStringSubmatch(line); m != nil {
+		for _, name := range t.takeGroup(m[1]) {
+			t.result.RecordSuccess(0)
+			t.logProgress("uploaded", name)
 		}
-		return nil
-	})
-
-	return files, err
+		return
+	}
+	if m := matchRe.FindStringSubmatch(line); m != nil {
+		t.match = m[1]
+		t.log.Debug("osxphotos: %s", line)
+		return
+	}
+	if m := duplicateRe.FindStringSubmatch(line); m != nil {
+		t.recordDuplicate(t.takeGroup(m[1]))
+		return
+	}
+	if m := importErrorRe.FindStringSubmatch(line); m != nil {
+		t.log.Debug("osxphotos: %s", line)
+		for _, name := range t.takeGroup(m[1]) {
+			t.log.Error("osxphotos could not import %s", name)
+			t.result.RecordError(name, "osxphotos could not import this file")
+		}
+		return
+	}
+	t.log.Debug("osxphotos: %s", line)
 }
 
-// importLineRe matches osxphotos import output like "Imported /path/to/file" or "Importing /path/to/file".
-// Anchored to avoid false positives on summary lines like "5 imported, 0 skipped".
-var importLineRe = regexp.MustCompile(`(?i)^(?:imported|importing)\s+(\S+)`)
-
-func parseImportLine(line string) string {
-	m := importLineRe.FindStringSubmatch(line)
-	if m == nil {
-		return ""
+// recordDuplicate records a group that osxphotos skipped. osxphotos compares only
+// the first file with the library, so the others may not be in it.
+func (t *importTracker) recordDuplicate(group []string) {
+	first := group[0]
+	reason := "matches an item in the Photos library"
+	if t.match != "" {
+		reason = "matches " + t.match
 	}
-	return filepath.Base(m[1])
+	t.match = ""
+	t.result.RecordSkippedFile(first, reason)
+	t.logProgress("already in Photos, skipped", fmt.Sprintf("%s (%s)", first, reason))
+
+	for _, name := range group[1:] {
+		t.unchecked++
+		t.result.RecordSkippedFile(name, "not checked, skipped along with "+first)
+		t.logProgress("not checked, skipped", fmt.Sprintf("%s (along with %s)", name, first))
+	}
 }
 
-// importErrorRe matches osxphotos error lines like "Error importing /path/to/file: reason"
-// or "Failed to import /path/to/file: reason".
-var importErrorRe = regexp.MustCompile(`(?i)(?:error|failed)\s+(?:importing|to import)\s+([^\s:]+)(?::\s*(.*))?`)
+// finish ends the transfer. Unchecked files share one warning because importing a
+// folder of live photos again would otherwise give one for every photo.
+func (t *importTracker) finish() {
+	if t.unchecked > 0 {
+		t.result.Warnings = append(t.result.Warnings, transfer.ValidationWarning{
+			Message: fmt.Sprintf("files skipped without being checked: %d. osxphotos compares only the first file "+
+				"of a live photo or RAW+JPEG pair with the library, so these may be missing from Photos. "+
+				"The report lists them as \"not checked\".", t.unchecked),
+		})
+	}
+	t.result.Finish()
+}
 
-func parseImportError(line string) (filename, reason string) {
-	m := importErrorRe.FindStringSubmatch(line)
-	if m == nil {
-		return "", ""
+func (t *importTracker) logProgress(action, name string) {
+	t.estimator.Tick()
+	done := t.result.Succeeded + t.result.Skipped + t.result.Failed
+	t.log.Info("[%d/%d] %s%s %s", done, t.result.Expected, t.estimator.Estimate(t.result.Expected-done), action, name)
+}
+
+// takeGroup returns and clears the current group. If the group is unknown, it
+// returns just the name given in the outcome line.
+func (t *importTracker) takeGroup(name string) []string {
+	group := t.group
+	t.group = nil
+	if len(group) == 0 {
+		return []string{name}
 	}
-	filename = filepath.Base(m[1])
-	reason = line
-	if len(m) > 2 && m[2] != "" {
-		reason = m[2]
+	return group
+}
+
+// groupPaths splits a comma-separated list of paths and makes them relative to
+// dir, since files in different subdirectories can share a name. It matches
+// against the known files because filenames can contain commas themselves.
+func groupPaths(list string, files []string, dir string) []string {
+	var paths []string
+	for list != "" {
+		i := slices.IndexFunc(files, func(f string) bool {
+			return list == f || strings.HasPrefix(list, f+", ")
+		})
+		if i < 0 {
+			return paths
+		}
+		path, err := filepath.Rel(dir, files[i])
+		if err != nil {
+			path = files[i]
+		}
+		paths = append(paths, path)
+		list = strings.TrimPrefix(list[len(files[i]):], ", ")
 	}
-	return filename, reason
+	return paths
 }

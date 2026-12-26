@@ -363,3 +363,23 @@ func TestValidateFlickrTransferLog_AllPresent(t *testing.T) {
 		t.Fatalf("expected 0 warnings, got %d: %v", len(result.Warnings), result.Warnings)
 	}
 }
+
+func TestValidateFlickrTransferLog_FilenameEntries(t *testing.T) {
+	dir := t.TempDir()
+	// An old-format entry, a reduced-size entry and one whose file is missing.
+	if err := os.WriteFile(filepath.Join(dir, "transfer.log"), []byte("111_abc.jpg\nreduced 222_abc.jpg\nreduced 333_abc.jpg\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"111_abc.jpg", "222_abc.jpg"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result := transfer.NewResult("flickr", "download", dir)
+	validateFlickrTransferLog(result, dir, logging.New(false, nil))
+
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0].Message, "333") {
+		t.Errorf("warnings = %v, want only one for 333", result.Warnings)
+	}
+}

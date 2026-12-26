@@ -3,6 +3,7 @@ package flickr
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -22,34 +23,23 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	c.log.Debug("starting Flickr upload from %s", inputDir)
 	result := transfer.NewResult("flickr", "upload", inputDir)
 
-	var files []string
-	seenDirs := make(map[string]bool)
-	err := filepath.WalkDir(inputDir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if media.IsSupportedFile(d.Name()) {
-			rel, relErr := filepath.Rel(inputDir, path)
-			if relErr != nil {
-				return fmt.Errorf("computing relative path: %w", relErr)
-			}
-			dir := filepath.Dir(rel)
-			if dir != "." && !seenDirs[dir] {
-				seenDirs[dir] = true
-				c.log.Info("uploading files from subdirectory: %s", dir)
-			}
-			files = append(files, rel)
-		}
-		return nil
+	// Flickr rejects RAW files, and a folder of them would look like an outage and
+	// abort the upload.
+	found, err := media.Scan(ctx, inputDir, func(name string) bool {
+		return media.IsSupportedFile(name) && !media.IsRaw(name)
 	})
 	if err != nil {
 		return result, fmt.Errorf("scanning input dir: %w", err)
+	}
+	result.AddWarnings(found.Warnings()...)
+
+	files := found.Files
+	seenDirs := make(map[string]bool)
+	for _, relPath := range files {
+		if dir := filepath.Dir(relPath); dir != "." && !seenDirs[dir] {
+			seenDirs[dir] = true
+			c.log.Info("uploading files from subdirectory: %s", dir)
+		}
 	}
 
 	if len(files) == 0 {
@@ -59,9 +49,9 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 	}
 
 	// Filter by date range (before applying limit)
+	dateFiltered := 0
 	if dateRange != nil {
 		var filtered []string
-		dateFiltered := 0
 		for _, relPath := range files {
 			if err := ctx.Err(); err != nil {
 				return result, err
@@ -94,10 +84,11 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 
 	if limit > 0 && len(files) > limit {
 		c.log.Info("limiting upload to %d of %d files", limit, len(files))
+		result.Limited = true
 		files = files[:limit]
 	}
 
-	result.Expected = len(files)
+	result.Expected = len(files) + dateFiltered
 	c.log.Info("found %d media files to upload", len(files))
 	estimator := transfer.NewEstimator()
 
@@ -120,7 +111,10 @@ func (c *Client) Upload(ctx context.Context, inputDir string, limit int, dateRan
 			if consecutiveFailures >= maxConsecutiveFailures {
 				c.log.Error("aborting: %d consecutive upload failures", consecutiveFailures)
 				result.Finish()
-				return result, fmt.Errorf("aborted after %d consecutive upload failures", consecutiveFailures)
+				// Uploads have no resume log, so say where to continue from.
+				firstFailed := files[i+1-consecutiveFailures]
+				return result, fmt.Errorf("aborted after %d consecutive upload failures starting at %s; the remaining %d files were not tried",
+					consecutiveFailures, firstFailed, remaining)
 			}
 			continue
 		}
@@ -198,15 +192,36 @@ func (c *Client) uploadFile(ctx context.Context, filePath string) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		c.log.Debug("reading upload response body: %v", readErr)
-	}
 	c.log.Debug("HTTP response: %d %s", resp.StatusCode, resp.Status)
 	c.log.Debug("upload response body: %s", string(respBody))
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("upload failed HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
+	if readErr != nil {
+		return fmt.Errorf("reading upload response: %w", readErr)
+	}
 
+	return checkUploadResponse(respBody)
+}
+
+// checkUploadResponse returns an error unless the response confirms the upload.
+// Flickr reports upload failures such as an exceeded quota with HTTP 200 and
+// stat="fail" in the XML body, so the HTTP status alone is not enough.
+func checkUploadResponse(body []byte) error {
+	var rsp struct {
+		XMLName xml.Name `xml:"rsp"`
+		Stat    string   `xml:"stat,attr"`
+		Err     struct {
+			Code int    `xml:"code,attr"`
+			Msg  string `xml:"msg,attr"`
+		} `xml:"err"`
+	}
+	if err := xml.Unmarshal(body, &rsp); err != nil {
+		return fmt.Errorf("unexpected upload response: %w: %s", err, string(body))
+	}
+	if rsp.Stat != "ok" {
+		return fmt.Errorf("Flickr rejected the upload: %s (code %d)", rsp.Err.Msg, rsp.Err.Code) //nolint:staticcheck // proper noun
+	}
 	return nil
 }
