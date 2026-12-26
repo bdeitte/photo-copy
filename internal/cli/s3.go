@@ -24,6 +24,7 @@ func newS3Cmd(opts *rootOpts) *cobra.Command {
 
 func newS3UploadCmd(opts *rootOpts) *cobra.Command {
 	var storageClass string
+	var overwrite bool
 
 	cmd := &cobra.Command{
 		Use:         "upload <input-dir> <s3-destination>",
@@ -52,9 +53,11 @@ func newS3UploadCmd(opts *rootOpts) *cobra.Command {
 			}
 
 			client := s3.NewClient(cfg, log)
+			client.Overwrite = overwrite
 
 			result, err := client.Upload(cmd.Context(), args[0], bucket, prefix, true, opts.limit, opts.parsedDateRange, storageClass)
 			if err != nil {
+				transfer.HandleFailed(result, log, args[0], err)
 				return err
 			}
 			transfer.HandleResult(result, log, args[0])
@@ -63,10 +66,13 @@ func newS3UploadCmd(opts *rootOpts) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&storageClass, "storage-class", "DEEP_ARCHIVE", "S3 storage class (e.g. STANDARD, GLACIER, DEEP_ARCHIVE)")
+	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "Replace files in S3 that have the same name but different contents")
 	return cmd
 }
 
 func newS3DownloadCmd(opts *rootOpts) *cobra.Command {
+	var overwrite bool
+
 	cmd := &cobra.Command{
 		Use:         "download <s3-source> <output-dir>",
 		Short:       "Download photos/videos from S3",
@@ -94,9 +100,11 @@ func newS3DownloadCmd(opts *rootOpts) *cobra.Command {
 			}
 
 			client := s3.NewClient(cfg, log)
+			client.Overwrite = overwrite
 
 			result, err := client.Download(cmd.Context(), bucket, prefix, args[1], true, opts.limit, opts.parsedDateRange)
 			if err != nil {
+				transfer.HandleFailed(result, log, args[1], err)
 				return err
 			}
 			transfer.HandleResult(result, log, args[1])
@@ -104,5 +112,6 @@ func newS3DownloadCmd(opts *rootOpts) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().BoolVar(&overwrite, "overwrite", false, "Replace local files that have the same name but different contents")
 	return cmd
 }

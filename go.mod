@@ -1,14 +1,16 @@
 module github.com/briandeitte/photo-copy
 
-go 1.25.0
+go 1.26.0
+
+toolchain go1.26.12
 
 require (
 	github.com/abema/go-mp4 v1.5.0
 	github.com/rwcarlsen/goexif v0.0.0-20190401172101-9e8deecbddbd
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/net v0.52.0
-	golang.org/x/oauth2 v0.35.0
-	golang.org/x/text v0.35.0
+	golang.org/x/net v0.65.0
+	golang.org/x/oauth2 v0.38.0
+	golang.org/x/text v0.45.0
 )
 
 require (

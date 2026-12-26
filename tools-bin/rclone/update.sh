@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-RCLONE_VERSION="${1:-v1.73.2}"
+RCLONE_VERSION="${1:-v1.76.1}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$SCRIPT_DIR"
 
@@ -50,7 +50,7 @@ download_rclone() {
     echo "Downloading rclone $RCLONE_VERSION for $platform..."
 
     local url="https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-${platform}.zip"
-    curl -sL "$url" -o "$TMPDIR/rclone.zip"
+    curl -sfL "$url" -o "$TMPDIR/rclone.zip"
     unzip -q -o "$TMPDIR/rclone.zip" -d "$TMPDIR"
 
     if [[ "$platform" == windows-* ]]; then

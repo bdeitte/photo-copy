@@ -7,7 +7,7 @@ if [[ "$(uname)" != "Darwin" ]]; then
     exit 0
 fi
 
-OSXPHOTOS_VERSION="${1:-0.75.6}"
+OSXPHOTOS_VERSION="${1:-0.78.3}"
 OSXPHOTOS_VERSION="${OSXPHOTOS_VERSION#v}"  # Strip leading 'v' if present
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$SCRIPT_DIR"

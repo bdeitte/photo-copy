@@ -378,3 +378,29 @@ func TestFormatBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestSubdirectoriesAreChecked(t *testing.T) {
+	dir := t.TempDir()
+	album := filepath.Join(dir, "Album")
+	if err := os.Mkdir(album, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"ok.jpg": "data", "empty.jpg": ""} {
+		if err := os.WriteFile(filepath.Join(album, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := NewResult("google-takeout", "import", dir)
+	r.Validate()
+	want := filepath.Join("Album", "empty.jpg")
+	if len(r.Warnings) != 1 || r.Warnings[0].File != want {
+		t.Errorf("warnings = %v, want one for %s", r.Warnings, want)
+	}
+	if err := r.ScanDir(); err != nil {
+		t.Fatal(err)
+	}
+	if r.Succeeded != 2 || r.TotalBytes != 4 {
+		t.Errorf("ScanDir counted %d files with %d bytes, want 2 with 4", r.Succeeded, r.TotalBytes)
+	}
+}

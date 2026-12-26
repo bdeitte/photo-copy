@@ -140,7 +140,7 @@ func buildJPEGWithIFD0Date(t *testing.T, tagID uint16, dateVal []byte) []byte {
 	valueOffset := uint32(8 + 2 + 12 + 4) // after IFD0
 	tiff = binary.LittleEndian.AppendUint16(tiff, tagID)
 	tiff = binary.LittleEndian.AppendUint16(tiff, 2)  // ASCII type
-	tiff = binary.LittleEndian.AppendUint32(tiff, 20)  // count (bytes)
+	tiff = binary.LittleEndian.AppendUint32(tiff, 20) // count (bytes)
 	tiff = binary.LittleEndian.AppendUint32(tiff, valueOffset)
 
 	// Next IFD offset (0 = no more IFDs)
@@ -186,7 +186,7 @@ func buildJPEGWithExifSubIFDDate(t *testing.T, tagID uint16, dateVal []byte) []b
 	tiff = binary.LittleEndian.AppendUint16(tiff, 1)
 	tiff = binary.LittleEndian.AppendUint16(tiff, tagID)
 	tiff = binary.LittleEndian.AppendUint16(tiff, 2)  // ASCII type
-	tiff = binary.LittleEndian.AppendUint32(tiff, 20)  // count
+	tiff = binary.LittleEndian.AppendUint32(tiff, 20) // count
 	tiff = binary.LittleEndian.AppendUint32(tiff, dateValueOffset)
 
 	// Next IFD offset
@@ -207,10 +207,10 @@ func wrapTIFFInJPEG(tiff []byte) []byte {
 	segLen := uint16(len(payload) + 2)
 
 	var jpeg []byte
-	jpeg = append(jpeg, 0xFF, 0xD8)                       // SOI
-	jpeg = append(jpeg, 0xFF, 0xE1)                       // APP1 marker
-	jpeg = append(jpeg, byte(segLen>>8), byte(segLen))    // segment length
+	jpeg = append(jpeg, 0xFF, 0xD8)                    // SOI
+	jpeg = append(jpeg, 0xFF, 0xE1)                    // APP1 marker
+	jpeg = append(jpeg, byte(segLen>>8), byte(segLen)) // segment length
 	jpeg = append(jpeg, payload...)
-	jpeg = append(jpeg, 0xFF, 0xD9)                       // EOI
+	jpeg = append(jpeg, 0xFF, 0xD9) // EOI
 	return jpeg
 }

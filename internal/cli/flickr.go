@@ -69,6 +69,7 @@ func runFlickrDownload(cmd *cobra.Command, opts *rootOpts, outputDir string) err
 	}
 	result, err := client.Download(cmd.Context(), outputDir, opts.limit, opts.noMetadata, opts.parsedDateRange)
 	if err != nil {
+		transfer.HandleStopped(result, log, outputDir, err)
 		return err
 	}
 	validateFlickrTransferLog(result, outputDir, log)
@@ -83,6 +84,7 @@ func runFlickrUpload(cmd *cobra.Command, opts *rootOpts, inputDir string) error 
 	}
 	result, err := client.Upload(cmd.Context(), inputDir, opts.limit, opts.parsedDateRange)
 	if err != nil {
+		transfer.HandleStopped(result, log, inputDir, err)
 		return err
 	}
 	transfer.HandleResult(result, log, inputDir)
@@ -122,7 +124,9 @@ func validateFlickrTransferLog(result *transfer.Result, outputDir string, log *l
 		if entry == "" {
 			continue
 		}
-		if _, ok := filesByPrefix[entry]; !ok {
+		// Entries are a photo ID, or a filename starting with it.
+		id, _, _ := strings.Cut(strings.TrimPrefix(entry, flickr.ReducedLogPrefix), "_")
+		if _, ok := filesByPrefix[id]; !ok {
 			result.Warnings = append(result.Warnings, transfer.ValidationWarning{
 				File:    entry,
 				Message: fmt.Sprintf("transfer log entry %q has no matching file on disk", entry),

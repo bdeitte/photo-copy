@@ -57,6 +57,7 @@ func newICloudDownloadCmd(opts *rootOpts) *cobra.Command {
 
 			result, err := client.Download(cmd.Context(), args[0], opts.limit, opts.parsedDateRange)
 			if err != nil {
+				transfer.HandleStopped(result, log, args[0], err)
 				return err
 			}
 			transfer.HandleResult(result, log, args[0])
@@ -78,6 +79,7 @@ func newICloudUploadCmd(opts *rootOpts) *cobra.Command {
 
 			result, err := client.Upload(cmd.Context(), args[0], opts.limit, opts.parsedDateRange)
 			if err != nil {
+				transfer.HandleStopped(result, log, args[0], err)
 				return err
 			}
 			transfer.HandleResult(result, log, args[0])

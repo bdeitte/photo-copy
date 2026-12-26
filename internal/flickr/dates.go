@@ -14,7 +14,8 @@ var flickrEpochSentinel = time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // resolvePhotoDate parses date_taken and date_upload from the Flickr API,
 // returning the best available time. Prefers date_taken; falls back to
-// date_upload. Returns zero time if both are unusable.
+// date_upload. Returns zero time if both are unusable. date_taken has no time zone
+// and is returned as UTC.
 func resolvePhotoDate(dateTaken, dateUpload string) time.Time {
 	if dateTaken != "" && dateTaken != "0000-00-00 00:00:00" {
 		if t, err := time.Parse(flickrDateFormat, dateTaken); err == nil && t.After(flickrEpochSentinel) {

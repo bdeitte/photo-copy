@@ -13,6 +13,10 @@ type Metadata struct {
 	Description string
 	Tags        []string
 	CreateDate  time.Time
+
+	// TitleIsFallback marks Title as a stand-in, such as a filename. It does not
+	// replace a title that is already in the file.
+	TitleIsFallback bool
 }
 
 // IsEmpty returns true if all fields are empty.
@@ -33,7 +37,17 @@ func BuildDublinCorePacket(meta Metadata) string {
 	sb.WriteString(`<?xpacket begin="` + "\xef\xbb\xbf" + `" id="W5M0MpCehiHzreSzNTczkc9d"?>`)
 	sb.WriteString(`<x:xmpmeta xmlns:x="adobe:ns:meta/">`)
 	sb.WriteString(`<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">`)
-	sb.WriteString(`<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/">`)
+	writeDescription(&sb, "", meta)
+	sb.WriteString(`</rdf:RDF>`)
+	sb.WriteString(`</x:xmpmeta>`)
+	sb.WriteString(`<?xpacket end="w"?>`)
+
+	return sb.String()
+}
+
+// writeDescription writes the non-empty fields of meta as an rdf:Description.
+func writeDescription(sb *strings.Builder, about string, meta Metadata) {
+	sb.WriteString(`<rdf:Description xmlns:rdf="` + rdfNamespace + `" rdf:about="` + EscapeXML(about) + `" xmlns:dc="` + dcNamespace + `" xmlns:xmp="` + xmpNamespace + `">`)
 
 	if meta.Title != "" {
 		sb.WriteString(`<dc:title><rdf:Alt><rdf:li xml:lang="x-default">`)
@@ -64,9 +78,4 @@ func BuildDublinCorePacket(meta Metadata) string {
 	}
 
 	sb.WriteString(`</rdf:Description>`)
-	sb.WriteString(`</rdf:RDF>`)
-	sb.WriteString(`</x:xmpmeta>`)
-	sb.WriteString(`<?xpacket end="w"?>`)
-
-	return sb.String()
 }

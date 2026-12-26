@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,12 @@ import (
 
 // FileError records a per-file failure for the end-of-transfer summary.
 type FileError struct {
+	File   string
+	Reason string
+}
+
+// FileSkip records why a file was skipped, for the report.
+type FileSkip struct {
 	File   string
 	Reason string
 }
@@ -38,12 +45,16 @@ type Result struct {
 	ScanLabel string // when set, PrintSummary uses this label instead of "succeeded" (e.g., "files in directory")
 	Limited   bool   // true when transfer was stopped by --limit; suppresses expected-vs-actual warning
 
-	Errors []FileError
-	Warnings []ValidationWarning
+	Errors       []FileError
+	SkippedFiles []FileSkip // skipped files with a known reason; Skipped counts all of them
+	Warnings     []ValidationWarning
 
 	StartTime time.Time
 	EndTime   time.Time
 }
+
+// limitedNote keeps a run with --limit from looking like a complete transfer.
+const limitedNote = "stopped by --limit, so there may be more files"
 
 // NewResult creates a Result and records the start time.
 func NewResult(service, operation, dir string) *Result {
@@ -70,6 +81,19 @@ func (r *Result) RecordError(filename, reason string) {
 // RecordSkip adds to the skipped count (already-transferred files).
 func (r *Result) RecordSkip(count int) {
 	r.Skipped += count
+}
+
+// RecordSkippedFile counts one skipped file and lists it in the report.
+func (r *Result) RecordSkippedFile(filename, reason string) {
+	r.Skipped++
+	r.SkippedFiles = append(r.SkippedFiles, FileSkip{File: filename, Reason: reason})
+}
+
+// AddWarnings adds warnings that are not about one specific file.
+func (r *Result) AddWarnings(messages ...string) {
+	for _, m := range messages {
+		r.Warnings = append(r.Warnings, ValidationWarning{Message: m})
+	}
 }
 
 // Finish records the end time.
@@ -103,26 +127,40 @@ func (r *Result) Validate() {
 
 	// Check for zero-size files in the output directory
 	if r.Dir != "" && (r.Operation == "download" || r.Operation == "import") {
-		entries, err := os.ReadDir(r.Dir)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
+		// Unreadable entries only make this check less complete.
+		_ = r.walkFiles(func(name string, info fs.FileInfo) {
 			if info.Size() == 0 {
-				r.Warnings = append(r.Warnings, ValidationWarning{
-					File:    e.Name(),
-					Message: "zero-size file",
-				})
+				r.Warnings = append(r.Warnings, ValidationWarning{File: name, Message: "zero-size file"})
 			}
-		}
+		})
 	}
+}
+
+// walkFiles calls fn for every file in r.Dir and its subdirectories, with its
+// relative path. It leaves out reports, and entries that cannot be read.
+func (r *Result) walkFiles(fn func(name string, info fs.FileInfo)) error {
+	return filepath.WalkDir(r.Dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == r.Dir {
+				return err
+			}
+			return nil
+		}
+		// WriteReport creates these.
+		if d.IsDir() || IsReport(d.Name()) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil //nolint:nilerr // the file is gone or unreadable
+		}
+		name, err := filepath.Rel(r.Dir, path)
+		if err != nil {
+			return err
+		}
+		fn(name, info)
+		return nil
+	})
 }
 
 // PrintSummary writes a human-readable summary to the logger (stderr).
@@ -148,6 +186,9 @@ func (r *Result) PrintSummary(log *logging.Logger) {
 
 	if r.Expected > 0 {
 		log.Info("expected: %d", r.Expected)
+	}
+	if r.Limited {
+		log.Info("%s", limitedNote)
 	}
 	log.Info("total size: %s", formatBytes(r.TotalBytes))
 	log.Info("duration: %s", r.Duration().Truncate(time.Second))
@@ -186,6 +227,9 @@ func HandleResult(result *Result, log *logging.Logger, reportDir string) {
 	if reportDir == "" {
 		reportDir = result.Dir
 	}
+	if result.EndTime.IsZero() {
+		result.Finish()
+	}
 	result.Validate()
 	result.PrintSummary(log)
 	if reportPath, err := result.WriteReport(reportDir); err != nil {
@@ -193,6 +237,33 @@ func HandleResult(result *Result, log *logging.Logger, reportDir string) {
 	} else {
 		log.Info("report written to %s", reportPath)
 	}
+}
+
+// HandleStopped is HandleResult for a transfer that err stopped early. The error is
+// added as a warning so that the partial counts do not look like a finished transfer.
+// It does nothing if no file was processed.
+func HandleStopped(result *Result, log *logging.Logger, reportDir string, err error) {
+	if result == nil || result.Succeeded+result.Skipped+result.Failed+result.Restoring == 0 {
+		return
+	}
+	HandleFailed(result, log, reportDir, err)
+}
+
+// HandleFailed is HandleStopped for transfers that do not report on every file, so
+// having no counts does not mean that nothing was tried.
+func HandleFailed(result *Result, log *logging.Logger, reportDir string, err error) {
+	if result == nil {
+		return
+	}
+	result.Warnings = append(result.Warnings, ValidationWarning{
+		Message: fmt.Sprintf("transfer stopped early: %v", err),
+	})
+	HandleResult(result, log, reportDir)
+}
+
+// IsReport reports whether a file has the name of a report from WriteReport.
+func IsReport(name string) bool {
+	return strings.HasPrefix(name, "photo-copy-report-") && strings.HasSuffix(name, ".txt")
 }
 
 // WriteReport writes a detailed report file and returns its path.
@@ -221,6 +292,9 @@ func (r *Result) WriteReport(dir string) (string, error) {
 	if r.Expected > 0 {
 		fmt.Fprintf(&b, "expected:  %d\n", r.Expected)
 	}
+	if r.Limited {
+		fmt.Fprintf(&b, "%s\n", limitedNote)
+	}
 	fmt.Fprintf(&b, "total size: %s\n\n", formatBytes(r.TotalBytes))
 
 	fmt.Fprintf(&b, "--- errors ---\n")
@@ -232,6 +306,14 @@ func (r *Result) WriteReport(dir string) (string, error) {
 		}
 	}
 	fmt.Fprintln(&b)
+
+	if len(r.SkippedFiles) > 0 {
+		fmt.Fprintf(&b, "--- skipped files ---\n")
+		for _, s := range r.SkippedFiles {
+			fmt.Fprintf(&b, "%s: %s\n", s.File, s.Reason)
+		}
+		fmt.Fprintln(&b)
+	}
 
 	fmt.Fprintf(&b, "--- validation ---\n")
 	if len(r.Warnings) == 0 {
@@ -249,30 +331,14 @@ func (r *Result) WriteReport(dir string) (string, error) {
 	return reportPath, os.WriteFile(reportPath, []byte(b.String()), 0644)
 }
 
-// ScanDir counts files and sizes in r.Dir. Used by S3 after rclone completes.
+// ScanDir counts files and sizes in r.Dir and its subdirectories. Used by S3 after rclone completes.
 // Sets ScanLabel so PrintSummary labels results as directory contents.
 func (r *Result) ScanDir() error {
 	r.ScanLabel = "files in directory"
-	entries, err := os.ReadDir(r.Dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		// Skip report files generated by WriteReport
-		if strings.HasPrefix(e.Name(), "photo-copy-report-") {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
+	return r.walkFiles(func(_ string, info fs.FileInfo) {
 		r.Succeeded++
 		r.TotalBytes += info.Size()
-	}
-	return nil
+	})
 }
 
 // formatBytes returns a human-readable byte size.

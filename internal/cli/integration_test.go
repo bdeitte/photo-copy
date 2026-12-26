@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,7 +15,7 @@ import (
 )
 
 // testImageData is fake image content used across tests.
-var testImageData = []byte("fake-jpeg-data-for-testing")
+var testImageData = []byte("\x00fake-jpeg-data-for-testing") // binary, unlike an error page
 
 // setupFlickrConfig writes a test Flickr config to the given dir.
 func setupFlickrConfig(t *testing.T, configDir string) {
@@ -94,6 +95,23 @@ func executeCmdCapture(t *testing.T, args ...string) (error, string) {
 	return cmdErr, buf.String()
 }
 
+// readReport returns the contents of the only transfer report in dir.
+func readReport(t *testing.T, dir string) string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "photo-copy-report-*.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 1 {
+		t.Fatalf("found %d reports in %s, want 1", len(paths), dir)
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
 // readLines reads a file and returns non-empty lines.
 func readLines(t *testing.T, path string) []string {
 	t.Helper()
@@ -141,7 +159,7 @@ func TestNoOpWarnings_NoMetadataOnUpload(t *testing.T) {
 	setupFlickrConfig(t, configDir)
 
 	mock := mockserver.NewFlickr(t).
-		OnUpload(mockserver.RespondStatus(200)).
+		OnUpload(mockserver.RespondFlickrUploaded()).
 		Start()
 
 	setTestEnv(t, configDir)

@@ -79,3 +79,10 @@ func ReadCreationTime(filePath string) (time.Time, error) {
 	// Reuse the existing mp4Epoch constant (seconds offset from Unix epoch)
 	return time.Unix(int64(creationTime)-mp4Epoch, 0), nil
 }
+
+// HasCreationTime reports whether an MP4 or MOV file already has a creation time.
+// Such a time comes from the camera, so an approximate date must not replace it.
+func HasCreationTime(filePath string) bool {
+	t, err := ReadCreationTime(filePath)
+	return err == nil && !t.IsZero()
+}

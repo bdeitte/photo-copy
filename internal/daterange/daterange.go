@@ -58,6 +58,14 @@ func Parse(s string) (*DateRange, error) {
 	return dr, nil
 }
 
+// WallClock returns the time that shows the same date and clock reading as t in the
+// local time zone, which is what ranges are in. Use it for times that have no time
+// zone of their own, such as EXIF dates. Otherwise a photo that was taken on the
+// first or last day of a range can be left out.
+func WallClock(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
+}
+
 // Contains reports whether t falls within the date range.
 // A nil DateRange contains all times.
 func (dr *DateRange) Contains(t time.Time) bool {

@@ -14,10 +14,12 @@ import (
 type Client struct {
 	cfg *config.ICloudConfig
 	log *logging.Logger
+
+	batchSize int // files per osxphotos run; tests lower it
 }
 
 func NewClient(cfg *config.ICloudConfig, log *logging.Logger) *Client {
-	return &Client{cfg: cfg, log: log}
+	return &Client{cfg: cfg, log: log, batchSize: uploadBatchSize}
 }
 
 // FindTool locates a tool binary using this search order:

@@ -175,3 +175,29 @@ func TestContainsOpenEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestWallClock_FirstAndLastMoments(t *testing.T) {
+	local := time.Local
+	t.Cleanup(func() { time.Local = local })
+	for _, offset := range []int{-10, 0, 13} {
+		time.Local = time.FixedZone("test", offset*3600)
+		dr, err := Parse("2024-06-15:2024-06-15")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for taken, want := range map[string]bool{
+			"2024-06-14T23:59:59Z": false,
+			"2024-06-15T00:00:00Z": true,
+			"2024-06-15T23:59:59Z": true,
+			"2024-06-16T00:00:00Z": false,
+		} {
+			parsed, err := time.Parse(time.RFC3339, taken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := dr.Contains(WallClock(parsed)); got != want {
+				t.Errorf("UTC%+d: photo taken %s in range = %v, want %v", offset, taken, got, want)
+			}
+		}
+	}
+}
