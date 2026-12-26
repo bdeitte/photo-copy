@@ -452,8 +452,8 @@ func TestRunRcloneWithProgress_GlacierErrorsCounted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected nil error when only glacier errors remain, got: %v", err)
 	}
-	if glacierPending != 2 {
-		t.Errorf("glacierPending = %d, want 2", glacierPending)
+	if len(glacierPending) != 2 {
+		t.Errorf("glacierPending = %v, want 2 files", glacierPending)
 	}
 }
 
@@ -473,8 +473,8 @@ func TestRunRcloneWithProgress_GlacierOnlyErrorsSuppressed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected nil error for glacier-only failures, got: %v", err)
 	}
-	if glacierPending != 1 {
-		t.Errorf("glacierPending = %d, want 1", glacierPending)
+	if len(glacierPending) != 1 {
+		t.Errorf("glacierPending = %v, want 1 files", glacierPending)
 	}
 }
 
@@ -488,8 +488,8 @@ func TestRunRcloneWithProgress_GlacierRetriesCountedOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pending != 1 {
-		t.Errorf("glacierPending = %d, want 1", pending)
+	if len(pending) != 1 {
+		t.Errorf("glacierPending = %v, want 1 files", pending)
 	}
 }
 
@@ -513,8 +513,8 @@ func TestRunRcloneWithProgress_GlacierPlusNonJSONFatal(t *testing.T) {
 	if !strings.Contains(err.Error(), "segmentation fault") {
 		t.Errorf("error should contain the fatal stderr text, got: %v", err)
 	}
-	if glacierPending != 1 {
-		t.Errorf("glacierPending = %d, want 1", glacierPending)
+	if len(glacierPending) != 1 {
+		t.Errorf("glacierPending = %v, want 1 files", glacierPending)
 	}
 }
 

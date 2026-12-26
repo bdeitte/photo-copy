@@ -68,3 +68,23 @@ esac
 	assertContainsAll(t, readReport(t, outputDir),
 		"failed:    1\n", "restoring: 1\n", "refused.jpg: Glacier restore refused: AccessDenied")
 }
+
+func TestS3Download_StoppedCopyKeepsRestoringCount(t *testing.T) {
+	// The copy fails after it reports the accepted file and before the refused one.
+	installFakeRclone(t, `case "$*" in
+*"--format pT"*) printf 'ok.jpg;GLACIER\nrefused.jpg;GLACIER\n' ;;
+lsf*) printf 'ok.jpg\nrefused.jpg\n' ;;
+backend*) echo '[{"Status":"OK","Remote":"ok.jpg"},{"Status":"AccessDenied","Remote":"refused.jpg"}]' ;;
+copy*)
+  echo '{"level":"error","msg":"Failed to copy: failed to open source object: Object in GLACIER, restore first","object":"ok.jpg"}' >&2
+  echo 'connection lost' >&2
+  exit 1 ;;
+esac
+`)
+	outputDir := t.TempDir()
+	if err := executeCmd(t, "s3", "download", "bucket", outputDir); err == nil {
+		t.Error("expected an error")
+	}
+	assertContainsAll(t, readReport(t, outputDir),
+		"failed:    1\n", "restoring: 1\n", "refused.jpg: Glacier restore refused: AccessDenied", "connection lost")
+}

@@ -227,11 +227,10 @@ func (c *Client) Download(ctx context.Context, bucket, prefix, outputDir string,
 	c.log.Debug("running: %s %s", setup.binaryPath, strings.Join(args, " "))
 	// ScanDir counts the files on disk, so take only the failures from this result.
 	copied := transfer.NewResult("s3", "download", outputDir)
-	glacierPending, err := c.runRcloneWithProgress(ctx, setup.binaryPath, args, total, "downloaded", copied)
+	pending, err := c.runRcloneWithProgress(ctx, setup.binaryPath, args, total, "downloaded", copied)
 	result.Failed = copied.Failed
 	result.Errors = copied.Errors
 	result.Warnings = copied.Warnings
-	result.Restoring = glacierPending
 
 	// A file that was not restored can still be downloaded if it was restored before.
 	refused := 0
@@ -243,8 +242,9 @@ func (c *Client) Download(ctx context.Context, bucket, prefix, outputDir string,
 		}
 		refused++
 		result.RecordError(f.File, f.Reason)
-		result.Restoring = max(0, result.Restoring-1)
+		delete(pending, f.File)
 	}
+	result.Restoring = len(pending)
 	if refused > 0 && err == nil {
 		err = fmt.Errorf("restore request failed and %d files could not be downloaded from Glacier; the first is %s: %s",
 			refused, result.Errors[len(result.Errors)-refused].File, result.Errors[len(result.Errors)-refused].Reason)
@@ -274,18 +274,19 @@ type rcloneLogEntry struct {
 const conflictMessage = "a file with this name but different contents already exists at the destination, so it was not copied (use --overwrite to replace it)"
 
 // runRcloneWithProgress runs rclone and logs its progress. Copied and failed files
-// are recorded in result, which can be nil.
-func (c *Client) runRcloneWithProgress(ctx context.Context, rclonePath string, args []string, total int, verb string, result *transfer.Result) (glacierPending int, err error) {
+// are recorded in result, which can be nil. It returns the set of files that are still
+// in Glacier.
+func (c *Client) runRcloneWithProgress(ctx context.Context, rclonePath string, args []string, total int, verb string, result *transfer.Result) (glacierPending map[string]bool, err error) {
 	cmd := exec.CommandContext(ctx, rclonePath, args...)
 	cmd.Stdout = os.Stdout
 
 	stderr, pipeErr := cmd.StderrPipe()
 	if pipeErr != nil {
-		return 0, fmt.Errorf("creating stderr pipe: %w", pipeErr)
+		return nil, fmt.Errorf("creating stderr pipe: %w", pipeErr)
 	}
 
 	if startErr := cmd.Start(); startErr != nil {
-		return 0, fmt.Errorf("starting rclone: %w", startErr)
+		return nil, fmt.Errorf("starting rclone: %w", startErr)
 	}
 
 	estimator := c.newEstimator()
@@ -293,7 +294,7 @@ func (c *Client) runRcloneWithProgress(ctx context.Context, rclonePath string, a
 	var lastError string
 	var nonGlacierErrors int
 	// rclone retries failed files, so an object can be logged more than once.
-	glacierObjects := make(map[string]bool)
+	glacierPending = make(map[string]bool)
 	failed := make(map[string]string) // object -> last error
 	var failedOrder []string
 	links := make(map[string]bool)
@@ -334,9 +335,8 @@ func (c *Client) runRcloneWithProgress(ctx context.Context, rclonePath string, a
 			if isGlacierError(entry.Msg) {
 				// "Attempt 1/3 failed ..." repeats the error of a file.
 				key := cmp.Or(entry.Object, entry.Msg)
-				if !strings.HasPrefix(entry.Msg, "Attempt ") && !glacierObjects[key] {
-					glacierObjects[key] = true
-					glacierPending++
+				if !strings.HasPrefix(entry.Msg, "Attempt ") {
+					glacierPending[key] = true
 				}
 				c.log.Debug("glacier restore pending: %s", entry.Object)
 				continue
@@ -394,11 +394,11 @@ func (c *Client) runRcloneWithProgress(ctx context.Context, rclonePath string, a
 
 	if scanErr := scanner.Err(); scanErr != nil {
 		_ = cmd.Wait()
-		return 0, fmt.Errorf("reading rclone output: %w", scanErr)
+		return nil, fmt.Errorf("reading rclone output: %w", scanErr)
 	}
 
 	if waitErr := cmd.Wait(); waitErr != nil {
-		if glacierPending > 0 && nonGlacierErrors == 0 && ctx.Err() == nil {
+		if len(glacierPending) > 0 && nonGlacierErrors == 0 && ctx.Err() == nil {
 			// All errors were glacier-related and context wasn't cancelled — not a real failure
 			return glacierPending, nil
 		}
