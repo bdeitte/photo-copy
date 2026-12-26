@@ -1,6 +1,7 @@
 package icloud
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -103,13 +104,28 @@ func buildUploadArgs(files []string) []string {
 // or slightly more to keep files that differ only in their extension together.
 // osxphotos makes one live photo out of an image and a video only if it gets both at
 // once.
+// The files must be in the order that groupByStem gives.
 func splitPoint(files []string, limit int) int {
-	stem := func(path string) string { return strings.TrimSuffix(path, filepath.Ext(path)) }
 	n := min(limit, len(files))
 	for n < len(files) && stem(files[n-1]) == stem(files[n]) {
 		n++
 	}
 	return n
+}
+
+// stem returns a path without its extension.
+func stem(path string) string { return strings.TrimSuffix(path, filepath.Ext(path)) }
+
+// groupByStem moves files that differ only in their extension next to each other.
+// Other names can sort between them, such as a.HEIC-edited.jpg between a.HEIC and a.MOV.
+func groupByStem(files []string) {
+	first := make(map[string]int)
+	for i, f := range files {
+		if _, ok := first[stem(f)]; !ok {
+			first[stem(f)] = i
+		}
+	}
+	slices.SortStableFunc(files, func(a, b string) int { return cmp.Compare(first[stem(a)], first[stem(b)]) })
 }
 
 // collectFiles returns the paths of the media files in inputDir, after applying the
@@ -133,6 +149,7 @@ func collectFiles(ctx context.Context, inputDir string, limit int, dateRange *da
 		}
 		files = append(files, path)
 	}
+	groupByStem(files)
 	if limit > 0 && len(files) > limit {
 		n := splitPoint(files, limit)
 		limited = n < len(files)

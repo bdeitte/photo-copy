@@ -295,6 +295,7 @@ done`, runs))
 func TestUpload_KeepsLivePhotosInOneBatch(t *testing.T) {
 	requireDarwin(t)
 	// osxphotos gets both files of a live photo in one run, or imports two items.
+	// Another name can sort between the two.
 	runs := filepath.Join(t.TempDir(), "runs")
 	installFakeTool(t, "PHOTO_COPY_OSXPHOTOS_PATH", fmt.Sprintf(`
 while [ "$1" != "--" ]; do shift; done
@@ -302,7 +303,7 @@ shift
 line=""
 for f in "$@"; do line="$line ${f##*/}"; done
 echo $line >> '%s'`, runs))
-	dir := uploadDir(t, "a.HEIC", "a.MOV", "b.jpg", "c.HEIC", "c.MOV", "d.jpg")
+	dir := uploadDir(t, "a.HEIC", "a.HEIC-edited.jpg", "a.MOV", "b.jpg", "c.HEIC", "c.MOV", "d.jpg")
 	client := newTestClient()
 	client.batchSize = 2
 
@@ -313,7 +314,7 @@ echo $line >> '%s'`, runs))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "a.HEIC a.MOV\nb.jpg c.HEIC c.MOV\nd.jpg\n"; string(data) != want {
+	if want := "a.HEIC a.MOV\na.HEIC-edited.jpg b.jpg\nc.HEIC c.MOV\nd.jpg\n"; string(data) != want {
 		t.Errorf("batches:\n%swant:\n%s", data, want)
 	}
 
