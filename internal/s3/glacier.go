@@ -1,7 +1,10 @@
 package s3
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -22,7 +25,7 @@ func isGlacierError(msg string) bool {
 // the paths of objects in GLACIER or DEEP_ARCHIVE storage classes.
 // Output format is "path;STORAGE_CLASS" per line.
 func parseStorageClasses(output string) []string {
-	trimmed := strings.TrimSpace(output)
+	trimmed := strings.Trim(output, "\r\n")
 	if trimmed == "" {
 		return nil
 	}
@@ -90,7 +93,7 @@ func detectGlacierFiles(ctx context.Context, rclonePath, configPath, source stri
 // for the specified files. Uses Bulk tier and 7-day lifetime.
 // The files list contains relative paths that need restore.
 func initiateRestore(ctx context.Context, rclonePath, configPath, source string, files []string, log *logging.Logger) error {
-	// Write file list to a temp file for --files-from
+	// Write file list to a temp file
 	f, err := os.CreateTemp("", "photo-copy-restore-*.txt")
 	if err != nil {
 		return fmt.Errorf("creating restore file list: %w", err)
@@ -105,13 +108,45 @@ func initiateRestore(ctx context.Context, rclonePath, configPath, source string,
 		return fmt.Errorf("writing restore file list: %w", writeErr)
 	}
 
-	args := []string{"backend", "restore", source, "--config", configPath, "-o", "priority=Bulk", "-o", "lifetime=7", "--files-from", f.Name()}
+	args := []string{"backend", "restore", source, "--config", configPath, "-o", "priority=Bulk", "-o", "lifetime=7", filesFromFlag, f.Name()}
 
 	log.Debug("initiating restore: %s %s", rclonePath, strings.Join(args, " "))
+	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, rclonePath, args...)
-	out, err := cmd.CombinedOutput()
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("rclone backend restore failed: %w\n%s", err, string(out))
+		return fmt.Errorf("rclone backend restore failed: %w\n%s", err, stderr.String())
+	}
+	return checkRestoreStatus(out, log)
+}
+
+// checkRestoreStatus returns an error if S3 refused to restore any object. rclone
+// reports that per object in its output and still exits successfully.
+func checkRestoreStatus(output []byte, log *logging.Logger) error {
+	if len(bytes.TrimSpace(output)) == 0 {
+		return nil
+	}
+	var objects []struct {
+		Status string
+		Remote string
+	}
+	if err := json.Unmarshal(output, &objects); err != nil {
+		return fmt.Errorf("reading restore results: %w", err)
+	}
+	refused := 0
+	firstReason := ""
+	for _, o := range objects {
+		// A restore that an earlier run started is not a problem.
+		if o.Status == "OK" || strings.Contains(o.Status, "RestoreAlreadyInProgress") {
+			continue
+		}
+		log.Error("restoring %s: %s", o.Remote, o.Status)
+		refused++
+		firstReason = cmp.Or(firstReason, o.Status)
+	}
+	if refused > 0 {
+		return fmt.Errorf("S3 did not restore %d of %d files: %s", refused, len(objects), firstReason)
 	}
 	return nil
 }

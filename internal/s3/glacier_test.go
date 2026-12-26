@@ -209,3 +209,28 @@ func main() { os.Exit(1) }
 		t.Fatal("expected error from failed restore")
 	}
 }
+
+func TestInitiateRestore_RefusedByS3(t *testing.T) {
+	// rclone exits with status 0 even if S3 refuses every restore.
+	tests := []struct {
+		name    string
+		output  string
+		wantErr string
+	}{
+		{"accepted", `[{"Status":"OK","Remote":"a.jpg"}]`, ""},
+		{"already in progress", `[{"Status":"api error RestoreAlreadyInProgress: Object restore is already in progress","Remote":"a.jpg"}]`, ""},
+		{"refused", `[{"Status":"OK","Remote":"a.jpg"},{"Status":"api error AccessDenied: Access Denied","Remote":"b.jpg"}]`, "1 of 2 files: api error AccessDenied"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			binary := buildFakeBinary(t, "package main\nimport \"os\"\nfunc main() { print(\"a log line on stderr\\n\"); os.Stdout.WriteString(`"+tt.output+"`) }\n")
+			err := initiateRestore(context.Background(), binary, "/tmp/config.conf", "s3:bucket", []string{"a.jpg"}, logging.New(false, nil))
+			if tt.wantErr == "" && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Errorf("error = %v, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}

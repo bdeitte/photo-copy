@@ -280,6 +280,13 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Fprintln(os.Stderr, `{"level":"error","msg":"Failed to copy: failed to open source object: Object in GLACIER, restore first: bucket=\"b\", key=\"photo2.jpg\""}`)
 		fmt.Fprintln(os.Stderr, `{"level":"error","msg":"Failed to copy: failed to open source object: Object in GLACIER, restore first: bucket=\"b\", key=\"photo3.jpg\""}`)
 		os.Exit(1)
+	case "glacier_retries":
+		// rclone logs the file again on every attempt, and sums up each attempt.
+		for attempt := 1; attempt <= 3; attempt++ {
+			fmt.Fprintln(os.Stderr, `{"level":"error","msg":"Failed to copy: failed to open source object: Object in GLACIER, restore first","object":"photo1.jpg"}`)
+			fmt.Fprintf(os.Stderr, "{\"level\":\"error\",\"msg\":\"Attempt %d/3 failed with 1 errors and: Object in GLACIER, restore first\"}\n", attempt)
+		}
+		os.Exit(1)
 	case "glacier_errors_only":
 		fmt.Fprintln(os.Stderr, `{"level":"error","msg":"Failed to copy: failed to open source object: Object in GLACIER, restore first: bucket=\"b\", key=\"photo1.jpg\""}`)
 		os.Exit(1)
@@ -471,6 +478,21 @@ func TestRunRcloneWithProgress_GlacierOnlyErrorsSuppressed(t *testing.T) {
 	}
 }
 
+func TestRunRcloneWithProgress_GlacierRetriesCountedOnce(t *testing.T) {
+	t.Setenv("GO_TEST_HELPER_PROCESS", "1")
+	t.Setenv("GO_TEST_HELPER_MODE", "glacier_retries")
+
+	client := NewClient(&config.S3Config{}, logging.New(false, nil))
+	args := []string{"-test.run=TestHelperProcess", "--"}
+	pending, err := client.runRcloneWithProgress(context.Background(), os.Args[0], args, 1, "downloaded", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 {
+		t.Errorf("glacierPending = %d, want 1", pending)
+	}
+}
+
 func TestRunRcloneWithProgress_GlacierPlusNonJSONFatal(t *testing.T) {
 	t.Setenv("GO_TEST_HELPER_PROCESS", "1")
 	t.Setenv("GO_TEST_HELPER_MODE", "glacier_plus_fatal")
@@ -621,9 +643,9 @@ func main() {
 			os.Exit(0)
 		}
 		if arg == "backend" {
-			// Find --files-from and write its contents to a marker
+			// Find the file list and write its contents to a marker
 			for i, a := range os.Args {
-				if a == "--files-from" && i+1 < len(os.Args) {
+				if a == "--files-from-raw" && i+1 < len(os.Args) {
 					data, _ := os.ReadFile(os.Args[i+1])
 					exe, _ := os.Executable()
 					marker := filepath.Join(filepath.Dir(exe), "..", "..", "restore-files")
@@ -677,7 +699,7 @@ func main() {
 	}
 	contents := strings.TrimSpace(string(data))
 	if contents != "need-restore.jpg" {
-		t.Errorf("restore --files-from should contain only 'need-restore.jpg', got: %q", contents)
+		t.Errorf("restore file list should contain only 'need-restore.jpg', got: %q", contents)
 	}
 }
 
