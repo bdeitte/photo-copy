@@ -196,3 +196,25 @@ func TestUpload_FileTypes(t *testing.T) {
 		t.Errorf("warnings = %v, want one about the .xmp file", result.Warnings)
 	}
 }
+
+func TestUpload_LimitCountsUppercaseNamesAndSaysSo(t *testing.T) {
+	bucket := startLocalS3(t)
+	dir := writeFiles(t, map[string]string{"A.JPG": "a", "B.JPG": "b"})
+
+	result, err := newLocalClient().Upload(context.Background(), dir, "bucket", "", true, 1, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContent(t, filepath.Join(bucket, "A.JPG"), "a")
+	if !result.Limited {
+		t.Error("the limit left out a file, but Limited is not set")
+	}
+
+	result, err = newLocalClient().Download(context.Background(), "bucket", "", t.TempDir(), true, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Limited || result.Succeeded != 1 {
+		t.Errorf("limited=%v succeeded=%d, want false and 1", result.Limited, result.Succeeded)
+	}
+}

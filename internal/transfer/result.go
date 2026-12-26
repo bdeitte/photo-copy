@@ -147,7 +147,7 @@ func (r *Result) walkFiles(fn func(name string, info fs.FileInfo)) error {
 			return nil
 		}
 		// WriteReport creates these.
-		if d.IsDir() || strings.HasPrefix(d.Name(), "photo-copy-report-") {
+		if d.IsDir() || IsReport(d.Name()) {
 			return nil
 		}
 		info, err := d.Info()
@@ -227,6 +227,9 @@ func HandleResult(result *Result, log *logging.Logger, reportDir string) {
 	if reportDir == "" {
 		reportDir = result.Dir
 	}
+	if result.EndTime.IsZero() {
+		result.Finish()
+	}
 	result.Validate()
 	result.PrintSummary(log)
 	if reportPath, err := result.WriteReport(reportDir); err != nil {
@@ -243,10 +246,24 @@ func HandleStopped(result *Result, log *logging.Logger, reportDir string, err er
 	if result == nil || result.Succeeded+result.Skipped+result.Failed+result.Restoring == 0 {
 		return
 	}
+	HandleFailed(result, log, reportDir, err)
+}
+
+// HandleFailed is HandleStopped for transfers that do not report on every file, so
+// having no counts does not mean that nothing was tried.
+func HandleFailed(result *Result, log *logging.Logger, reportDir string, err error) {
+	if result == nil {
+		return
+	}
 	result.Warnings = append(result.Warnings, ValidationWarning{
 		Message: fmt.Sprintf("transfer stopped early: %v", err),
 	})
 	HandleResult(result, log, reportDir)
+}
+
+// IsReport reports whether a file has the name of a report from WriteReport.
+func IsReport(name string) bool {
+	return strings.HasPrefix(name, "photo-copy-report-") && strings.HasSuffix(name, ".txt")
 }
 
 // WriteReport writes a detailed report file and returns its path.

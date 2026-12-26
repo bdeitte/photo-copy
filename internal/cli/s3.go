@@ -57,7 +57,7 @@ func newS3UploadCmd(opts *rootOpts) *cobra.Command {
 
 			result, err := client.Upload(cmd.Context(), args[0], bucket, prefix, true, opts.limit, opts.parsedDateRange, storageClass)
 			if err != nil {
-				transfer.HandleStopped(result, log, args[0], err)
+				transfer.HandleFailed(result, log, args[0], err)
 				return err
 			}
 			transfer.HandleResult(result, log, args[0])
@@ -104,7 +104,7 @@ func newS3DownloadCmd(opts *rootOpts) *cobra.Command {
 
 			result, err := client.Download(cmd.Context(), bucket, prefix, args[1], true, opts.limit, opts.parsedDateRange)
 			if err != nil {
-				transfer.HandleStopped(result, log, args[1], err)
+				transfer.HandleFailed(result, log, args[1], err)
 				return err
 			}
 			transfer.HandleResult(result, log, args[1])

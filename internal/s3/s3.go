@@ -108,10 +108,11 @@ func (c *Client) Upload(ctx context.Context, inputDir, bucket, prefix string, me
 	args = append(args, filterFlags...)
 
 	if limit > 0 {
-		filesFromPath, err := c.buildFilesFrom(ctx, setup.binaryPath, setup.configPath, inputDir, args, limit)
+		filesFromPath, limited, err := c.buildFilesFrom(ctx, setup.binaryPath, setup.configPath, inputDir, args, limit)
 		if err != nil {
 			return result, fmt.Errorf("building file list for limit: %w", err)
 		}
+		result.Limited = limited
 		if filesFromPath == "" {
 			result.Finish()
 			return result, nil
@@ -143,6 +144,9 @@ func (c *Client) Upload(ctx context.Context, inputDir, bucket, prefix string, me
 
 func (c *Client) Download(ctx context.Context, bucket, prefix, outputDir string, mediaOnly bool, limit int, dateRange *daterange.DateRange) (*transfer.Result, error) {
 	result := transfer.NewResult("s3", "download", outputDir)
+	if err := os.MkdirAll(outputDir, 0755); err != nil {
+		return result, fmt.Errorf("creating output dir: %w", err)
+	}
 
 	setup, err := c.prepareRclone()
 	if err != nil {
@@ -162,10 +166,11 @@ func (c *Client) Download(ctx context.Context, bucket, prefix, outputDir string,
 	args = append(args, filterFlags...)
 
 	if limit > 0 {
-		filesFromPath, err := c.buildFilesFrom(ctx, setup.binaryPath, setup.configPath, src, args, limit)
+		filesFromPath, limited, err := c.buildFilesFrom(ctx, setup.binaryPath, setup.configPath, src, args, limit)
 		if err != nil {
 			return result, fmt.Errorf("building file list for limit: %w", err)
 		}
+		result.Limited = limited
 		if filesFromPath == "" {
 			result.Finish()
 			return result, nil
@@ -181,7 +186,7 @@ func (c *Client) Download(ctx context.Context, bucket, prefix, outputDir string,
 	}
 
 	// Detect and restore Glacier objects
-	var restoreFailed bool
+	var notRestored []transfer.FileError
 	glacierFiles, detectErr := detectGlacierFiles(ctx, setup.binaryPath, setup.configPath, src, filterFlags)
 	if detectErr != nil {
 		return result, detectErr
@@ -193,13 +198,19 @@ func (c *Client) Download(ctx context.Context, bucket, prefix, outputDir string,
 		}
 		if len(needRestore) > 0 {
 			c.log.Info("Initiating Glacier restore for %d files (Bulk tier, ~5-12 hours)...", len(needRestore))
-			if restoreErr := initiateRestore(ctx, setup.binaryPath, setup.configPath, src, needRestore, c.log); restoreErr != nil {
-				if ctx.Err() != nil {
-					return result, ctx.Err()
+			var restoreErr error
+			notRestored, restoreErr = initiateRestore(ctx, setup.binaryPath, setup.configPath, src, needRestore, c.log)
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			if restoreErr != nil {
+				for _, file := range needRestore {
+					notRestored = append(notRestored, transfer.FileError{File: file, Reason: "Glacier restore request failed"})
 				}
 				c.log.Error("restore request failed: %v", restoreErr)
+			}
+			if len(notRestored) > 0 {
 				c.log.Info("Continuing with download — already-restored files will still be downloaded")
-				restoreFailed = true
 			}
 		}
 	}
@@ -220,14 +231,26 @@ func (c *Client) Download(ctx context.Context, bucket, prefix, outputDir string,
 	result.Failed = copied.Failed
 	result.Errors = copied.Errors
 	result.Warnings = copied.Warnings
-	if restoreFailed && glacierPending > 0 && err == nil {
-		// Restore initiation failed but glacier errors were suppressed during copy.
-		// Surface this as an error since the files won't actually be restoring.
-		err = fmt.Errorf("restore request failed and %d files could not be downloaded from Glacier", glacierPending)
-	}
 	result.Restoring = glacierPending
-	if glacierPending > 0 && !restoreFailed {
-		c.log.Info("%d files still restoring from Glacier — re-run this command in a few hours", glacierPending)
+
+	// A file that was not restored can still be downloaded if it was restored before.
+	refused := 0
+	for _, f := range notRestored {
+		_, statErr := os.Stat(filepath.Join(outputDir, f.File))
+		alreadyFailed := slices.ContainsFunc(copied.Errors, func(e transfer.FileError) bool { return e.File == f.File })
+		if statErr == nil || alreadyFailed {
+			continue
+		}
+		refused++
+		result.RecordError(f.File, f.Reason)
+		result.Restoring = max(0, result.Restoring-1)
+	}
+	if refused > 0 && err == nil {
+		err = fmt.Errorf("restore request failed and %d files could not be downloaded from Glacier; the first is %s: %s",
+			refused, result.Errors[len(result.Errors)-refused].File, result.Errors[len(result.Errors)-refused].Reason)
+	}
+	if result.Restoring > 0 {
+		c.log.Info("%d files still restoring from Glacier — re-run this command in a few hours", result.Restoring)
 	}
 	result.Finish()
 	if scanErr := result.ScanDir(); scanErr != nil {
@@ -464,7 +487,7 @@ func buildDownloadArgs(configPath, bucket, prefix, outputDir string) []string {
 
 // buildFilesFrom runs "rclone lsf" on the source to list files, takes the first `limit` entries,
 // writes them to a temp file, and returns the path. The caller must remove the file when done.
-func (c *Client) buildFilesFrom(ctx context.Context, rclonePath, configPath, source string, copyArgs []string, limit int) (_ string, err error) {
+func (c *Client) buildFilesFrom(ctx context.Context, rclonePath, configPath, source string, copyArgs []string, limit int) (path string, limited bool, err error) {
 	// Build lsf args, carrying over any --include and --min-age/--max-age filters from the copy args
 	lsfArgs := []string{"lsf", source, "--config", configPath, "--files-only", "-R"}
 	for i := 0; i < len(copyArgs); i++ {
@@ -474,6 +497,8 @@ func (c *Client) buildFilesFrom(ctx context.Context, rclonePath, configPath, sou
 				lsfArgs = append(lsfArgs, "--include", copyArgs[i+1])
 				i++
 			}
+		case "--ignore-case":
+			lsfArgs = append(lsfArgs, copyArgs[i])
 		case "--min-age", "--max-age":
 			if i+1 < len(copyArgs) {
 				lsfArgs = append(lsfArgs, copyArgs[i], copyArgs[i+1])
@@ -486,26 +511,27 @@ func (c *Client) buildFilesFrom(ctx context.Context, rclonePath, configPath, sou
 	cmd := exec.CommandContext(ctx, rclonePath, lsfArgs...)
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("rclone lsf failed: %w", err)
+		return "", false, fmt.Errorf("rclone lsf failed: %w", err)
 	}
 
 	// Names can start or end with a space.
 	trimmed := strings.Trim(string(out), "\r\n")
 	if trimmed == "" {
 		c.log.Info("no files found to transfer")
-		return "", nil
+		return "", false, nil
 	}
 	lines := strings.Split(trimmed, "\n")
 	if len(lines) > limit {
 		c.log.Info("limiting transfer to %d of %d files", limit, len(lines))
 		lines = lines[:limit]
+		limited = true
 	} else {
 		c.log.Debug("found %d files (within limit of %d)", len(lines), limit)
 	}
 
 	f, err := os.CreateTemp("", "photo-copy-files-from-*.txt")
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	_, err = f.WriteString(strings.Join(lines, "\n") + "\n")
 	if cerr := f.Close(); cerr != nil && err == nil {
@@ -513,10 +539,10 @@ func (c *Client) buildFilesFrom(ctx context.Context, rclonePath, configPath, sou
 	}
 	if err != nil {
 		_ = os.Remove(f.Name())
-		return "", err
+		return "", false, err
 	}
 
-	return f.Name(), nil
+	return f.Name(), limited, nil
 }
 
 // buildDateRangeFlags converts a DateRange into rclone --min-age/--max-age flags.

@@ -2,7 +2,6 @@ package s3
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/briandeitte/photo-copy/internal/logging"
+	"github.com/briandeitte/photo-copy/internal/transfer"
 )
 
 // isGlacierError returns true if the rclone error message indicates
@@ -91,12 +91,13 @@ func detectGlacierFiles(ctx context.Context, rclonePath, configPath, source stri
 
 // initiateRestore calls "rclone backend restore" to begin Glacier restore
 // for the specified files. Uses Bulk tier and 7-day lifetime.
-// The files list contains relative paths that need restore.
-func initiateRestore(ctx context.Context, rclonePath, configPath, source string, files []string, log *logging.Logger) error {
+// The files list contains relative paths that need restore. It returns the files that
+// S3 refused to restore, or an error if the whole request failed.
+func initiateRestore(ctx context.Context, rclonePath, configPath, source string, files []string, log *logging.Logger) ([]transfer.FileError, error) {
 	// Write file list to a temp file
 	f, err := os.CreateTemp("", "photo-copy-restore-*.txt")
 	if err != nil {
-		return fmt.Errorf("creating restore file list: %w", err)
+		return nil, fmt.Errorf("creating restore file list: %w", err)
 	}
 	defer func() { _ = os.Remove(f.Name()) }()
 
@@ -105,7 +106,7 @@ func initiateRestore(ctx context.Context, rclonePath, configPath, source string,
 		writeErr = closeErr
 	}
 	if writeErr != nil {
-		return fmt.Errorf("writing restore file list: %w", writeErr)
+		return nil, fmt.Errorf("writing restore file list: %w", writeErr)
 	}
 
 	args := []string{"backend", "restore", source, "--config", configPath, "-o", "priority=Bulk", "-o", "lifetime=7", filesFromFlag, f.Name()}
@@ -116,37 +117,30 @@ func initiateRestore(ctx context.Context, rclonePath, configPath, source string,
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("rclone backend restore failed: %w\n%s", err, stderr.String())
+		return nil, fmt.Errorf("rclone backend restore failed: %w\n%s", err, stderr.String())
 	}
-	return checkRestoreStatus(out, log)
+	return refusedRestores(out)
 }
 
-// checkRestoreStatus returns an error if S3 refused to restore any object. rclone
-// reports that per object in its output and still exits successfully.
-func checkRestoreStatus(output []byte, log *logging.Logger) error {
+// refusedRestores returns the objects that S3 refused to restore. rclone reports that
+// per object in its output and still exits successfully.
+func refusedRestores(output []byte) ([]transfer.FileError, error) {
 	if len(bytes.TrimSpace(output)) == 0 {
-		return nil
+		return nil, nil
 	}
 	var objects []struct {
 		Status string
 		Remote string
 	}
 	if err := json.Unmarshal(output, &objects); err != nil {
-		return fmt.Errorf("reading restore results: %w", err)
+		return nil, fmt.Errorf("reading restore results: %w", err)
 	}
-	refused := 0
-	firstReason := ""
+	var refused []transfer.FileError
 	for _, o := range objects {
 		// A restore that an earlier run started is not a problem.
-		if o.Status == "OK" || strings.Contains(o.Status, "RestoreAlreadyInProgress") {
-			continue
+		if o.Status != "OK" && !strings.Contains(o.Status, "RestoreAlreadyInProgress") {
+			refused = append(refused, transfer.FileError{File: o.Remote, Reason: "Glacier restore refused: " + o.Status})
 		}
-		log.Error("restoring %s: %s", o.Remote, o.Status)
-		refused++
-		firstReason = cmp.Or(firstReason, o.Status)
 	}
-	if refused > 0 {
-		return fmt.Errorf("S3 did not restore %d of %d files: %s", refused, len(objects), firstReason)
-	}
-	return nil
+	return refused, nil
 }
