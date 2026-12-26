@@ -221,3 +221,65 @@ func TestImportTakeout_WarnsWhenMetadataIsNotAdded(t *testing.T) {
 		t.Errorf("file time = %v, want the date from the sidecar", info.ModTime())
 	}
 }
+
+func TestImportTakeout_KeepsExistingPartFile(t *testing.T) {
+	takeoutDir, outputDir := t.TempDir(), t.TempDir()
+	mine := filepath.Join(outputDir, "IMG_1.png.part")
+	if err := os.WriteFile(mine, []byte("mine"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// This name is valid, but not with a suffix added to it.
+	long := strings.Repeat("a", 250) + ".png"
+	writeZip(t, filepath.Join(takeoutDir, "a.zip"),
+		zipFile{"Google Photos/IMG_1.png", "photo"}, zipFile{"Google Photos/" + long, "long name"})
+
+	if result := importAll(t, takeoutDir, outputDir); result.Succeeded != 2 {
+		t.Errorf("succeeded = %d, want 2: %v", result.Succeeded, result.Errors)
+	}
+	assertContents(t, outputDir, "long name", "photo")
+	if data, err := os.ReadFile(mine); err != nil || string(data) != "mine" {
+		t.Errorf("existing file contains %q (error %v), want it unchanged", data, err)
+	}
+	if left, err := filepath.Glob(filepath.Join(outputDir, ".photo-copy-*.part")); err != nil || len(left) != 0 {
+		t.Errorf("temporary files left behind: %v (error %v)", left, err)
+	}
+}
+
+func TestImportTakeout_OnlyTarFiles(t *testing.T) {
+	takeoutDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(takeoutDir, "takeout-001.tgz"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ImportTakeout(context.Background(), takeoutDir, t.TempDir(), nil, false)
+	if err == nil || !strings.Contains(err.Error(), "takeout-001.tgz") || !strings.Contains(err.Error(), "choose .zip") {
+		t.Errorf("error = %v, want one that names the file and the right format", err)
+	}
+}
+
+func TestImportTakeout_ZipReplacedDuringImport(t *testing.T) {
+	takeoutDir, outputDir := t.TempDir(), t.TempDir()
+	names := []string{"a", "b"}
+	write := func(content string) {
+		for _, name := range names {
+			writeZip(t, filepath.Join(takeoutDir, name+".zip"), zipFile{"Google Photos/Trip/" + name + ".png", name + content})
+		}
+	}
+	write(" original")
+	replaced := false
+	result, err := ImportTakeout(context.Background(), takeoutDir, outputDir, nil, true, withAfterExtract(func() {
+		if !replaced {
+			replaced = true
+			write(" replaced")
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Succeeded != 1 || result.Failed != 1 {
+		t.Errorf("succeeded=%d failed=%d, want 1 and 1", result.Succeeded, result.Failed)
+	}
+	// The original must still be imported once it is back.
+	write(" original")
+	importAll(t, takeoutDir, outputDir)
+	assertContents(t, filepath.Join(outputDir, "Trip"), "a original", "b original")
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -89,6 +90,10 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 	}
 
 	if len(zipFiles) == 0 {
+		if len(tarFiles) > 0 {
+			return result, fmt.Errorf("no zip files found in %s, and these cannot be imported: %s (export again and choose .zip as the file type)",
+				takeoutDir, strings.Join(tarFiles, ", "))
+		}
 		return result, fmt.Errorf("no zip files found in %s", takeoutDir)
 	}
 
@@ -198,6 +203,13 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				continue
 			}
 			f := r.File[me.fileIndex]
+			if f.CRC32 != me.crc32 || f.UncompressedSize64 != me.size {
+				result.RecordError(me.basename, "the zip file changed during the import")
+				estimator.Tick()
+				processed := result.Succeeded + result.Skipped + result.Failed
+				log.Error("[%d/%d] %sentry %s changed in zip %s", processed, result.Expected, estimator.Estimate(result.Expected-processed), me.entryName, g.zipPath)
+				continue
+			}
 
 			// Determine destination path: album -> subdirectory, year -> flat.
 			// displayPath reflects the actual on-disk name and is used for
@@ -272,10 +284,9 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 			}
 			// The file gets its real name only once it is complete, so that an
 			// interrupted run cannot leave something that looks like a good photo.
-			partPath := destPath + ".part"
 			var photoDate time.Time
 			var metaErr error
-			err := extractFile(ctx, f, partPath)
+			partPath, err := extractFile(ctx, f, filepath.Dir(destPath))
 			if err == nil && !noMetadata {
 				var jd []byte
 				if me.jsonEntry != nil {
@@ -290,7 +301,9 @@ func ImportTakeout(ctx context.Context, takeoutDir, outputDir string, log *loggi
 				err = os.Rename(partPath, destPath)
 			}
 			if err != nil {
-				_ = os.Remove(partPath) // the first error is the one to report
+				if partPath != "" {
+					_ = os.Remove(partPath) // the first error is the one to report
+				}
 				if ctx.Err() != nil {
 					_ = r.Close()
 					return result, ctx.Err()
@@ -479,27 +492,38 @@ func readZipEntry(log *logging.Logger, f *zip.File, name string) []byte {
 	return data
 }
 
-// extractFile writes a zip entry to path. The zip reader checks the size and
-// checksum. On error, the caller must remove the file.
-func extractFile(ctx context.Context, f *zip.File, path string) (err error) {
+// extractFile writes a zip entry to a new temporary file in dir and returns its path.
+// The zip reader checks the size and checksum. The path is not empty if there is a file
+// to remove or rename, even on error.
+func extractFile(ctx context.Context, f *zip.File, dir string) (path string, err error) {
 	rc, err := f.Open()
 	if err != nil {
-		return fmt.Errorf("opening zip entry: %w", err)
+		return "", fmt.Errorf("opening zip entry: %w", err)
 	}
 	defer func() { _ = rc.Close() }()
 
-	out, err := os.Create(path)
+	out, err := createPartFile(dir)
 	if err != nil {
-		return fmt.Errorf("creating %s: %w", path, err)
+		return "", fmt.Errorf("creating temporary file: %w", err)
 	}
-	defer func() {
-		if cerr := out.Close(); cerr != nil && err == nil {
-			err = cerr
-		}
-	}()
-
 	_, err = copyWithContext(ctx, out, rc)
-	return err
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return out.Name(), err
+}
+
+// createPartFile creates a temporary file. The name is short, so that it is valid for
+// every photo, and new, so that no existing file is lost. Unlike os.CreateTemp, it
+// gives the file the usual permissions, since the photo keeps them.
+func createPartFile(dir string) (*os.File, error) {
+	for {
+		path := filepath.Join(dir, fmt.Sprintf(".photo-copy-%08x.part", rand.Uint32()))
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0666)
+		if !errors.Is(err, os.ErrExist) {
+			return f, err
+		}
+	}
 }
 
 // isFlattened reports whether an entry is extracted to the output root rather
